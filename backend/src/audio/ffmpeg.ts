@@ -177,6 +177,10 @@ function runFfmpeg(args: string[], input?: Buffer): Promise<void> {
       if (code === 0) finish(null)
       else finish(new Error(`ffmpeg exited ${code}: ${stderr.trim().slice(0, 160)}`))
     })
+    // A process that dies before reading its input makes the write fail with
+    // EPIPE. The verdict is the exit code, not the broken pipe: without a
+    // listener this 'error' is uncaught and takes the whole backend down.
+    child.stdin?.on('error', () => undefined)
     if (input) child.stdin?.end(input)
     else child.stdin?.end()
   })

@@ -30,6 +30,7 @@
   "options.sayVoice": "Сказать (голосовое)",
   "options.justRead": "Просто прочитать",
   "replies.emptyTitle": "НЕТ ОТВЕТОВ",
+  "replies.loadingHint": "двойной тап — назад",
   "replies.emptyHint": "тап — повторить · свайп ↓ — сказать",
   "replies.sayItHint": "свайп ↓ — сказать",
   "replies.notConfigured": "LLM не настроен",

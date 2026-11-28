@@ -67,10 +67,12 @@ const VOICE_DOWNLOAD_MS = 8_000
  * A voice note is a document whose author sets the size, and the page asks for
  * a transcript of every unread note by itself. An oversized "voice" therefore
  * reaches memory without anyone asking: refuse it before the download, not
- * after. Telegram's own recording cap is one minute; ten is already hostile.
+ * after. Both caps follow the same product limit as our own recording: two
+ * minutes and 8 MB, so a note we would not send is not one we transcribe.
  */
 const MAX_VOICE_BYTES = 8 * 1024 * 1024
-const MAX_VOICE_SECONDS = 600
+/** Same 120 s ceiling as `/voice` and the glasses recorder (task v0.7 §3). */
+const MAX_VOICE_SECONDS = 120
 
 /** TL `long` arrives as BigInteger; a size beyond 2^53 is a hostile file anyway. */
 function sizeOf(value: unknown): number {

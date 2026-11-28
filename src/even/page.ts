@@ -245,7 +245,14 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
     lastChunkAt = Date.now()
     lastSoundAt = lastChunkAt
     const ok = await target.audio(true)
-    if (seq !== micSeq || s.screen.kind !== 'listening') return
+    if (seq !== micSeq || s.screen.kind !== 'listening') {
+      // The user left LISTENING while the adapter was still opening the mic:
+      // `stopMic` may have run *before* the capture actually started, so the
+      // indicator would stay on. Close it again — but only when the screen is
+      // gone: otherwise a newer attempt owns the microphone (v0.7.1 §3).
+      if (s.screen.kind !== 'listening') void target.audio(false)
+      return
+    }
 
     if (!ok) {
       // Refused (permission, or no capture on this host). There is no fallback
@@ -511,15 +518,19 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
   /**
    * Incoming voice notes are transcribed as soon as the feed arrives, not when
    * the message is opened: CHAT must show the words at once (owner's call,
-   * 27.11). Two at a time — whisper is one model on one machine, and a burst of
-   * notes would otherwise queue for a minute. One attempt per message: a
+   * 27.11). Three at a time — whisper is one model on one machine, and a burst
+   * of notes would otherwise queue for a minute. One attempt per message: a
    * failure leaves the media word and is retried only after the feed is
    * reloaded.
    */
   function maybeRequestIncomingTranscript(): void {
     const handler = incomingTranscriptHandler
     if (handler === null) return
-    if (transcriptsInFlight.size >= LINES.TRANSCRIPTS_AT_ONCE) return
+    // While the person records or waits for whisper, one of the three slots is
+    // theirs: background notes may take only two, or a dictation queues behind
+    // three 25 s jobs and the phone gives up before it starts (v0.7.1 §2).
+    const limit =
+      s.screen.kind === 'listening' ? LINES.TRANSCRIPTS_AT_ONCE - 1 : LINES.TRANSCRIPTS_AT_ONCE
 
     const ask = (chatId: string, msg: MockMessage): boolean => {
       if (!msg.voice || msg.transcript || !msg.remoteId) return false
@@ -529,10 +540,11 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
       handler(chatId, msg.remoteId)
       return true
     }
-    const full = (): boolean => transcriptsInFlight.size >= LINES.TRANSCRIPTS_AT_ONCE
+    const full = (): boolean => transcriptsInFlight.size >= limit
 
-    // The message on screen first: the reply options wait for its transcript,
-    // and two busy slots taken by other notes would stretch that wait.
+    // The message on screen first, even past the limit: its transcript is what
+    // the reply options wait for, so it must not sit behind three background
+    // notes (v0.7.1 §4). Everything else waits for a free client slot.
     const scr = s.screen
     if (
       scr.kind === 'chat' ||
@@ -542,8 +554,9 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
     ) {
       const chat = chatById(s, scr.chatId)
       const msg = chat ? unreadMsgs(chat, s.read)[scr.msgIndex] : undefined
-      if (chat && msg && ask(chat.id, msg) && full()) return
+      if (chat && msg) ask(chat.id, msg)
     }
+    if (full()) return
     for (const chat of s.chats) {
       for (const msg of unreadMsgs(chat, s.read)) {
         if (ask(chat.id, msg) && full()) return

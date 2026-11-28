@@ -30,16 +30,29 @@ function logHarness() {
   return { log, event: (name) => events.find((line) => line.event === name), events }
 }
 /** A whisper-server stand-in: counts requests, remembers the body, answers text. */
-async function fakeWhisper(answer = { text: 'hello there' }) {
+async function fakeWhisper(
+  answer = { text: 'hello there' },
+  { delayMs = 0, hang = false } = {},
+) {
   const requests = []
+  let active = 0
+  let maxActive = 0
   const server = createServer((request, response) => {
     const chunks = []
     request.on('data', (chunk) => chunks.push(chunk))
     request.on('end', () => {
+      active += 1
+      maxActive = Math.max(maxActive, active)
       const body = Buffer.concat(chunks)
       requests.push({ url: request.url, body })
-      response.writeHead(200, { 'Content-Type': 'application/json' })
-      response.end(JSON.stringify(answer))
+      if (hang) return // the client's own budget must end this request
+      const reply = () => {
+        active -= 1
+        response.writeHead(200, { 'Content-Type': 'application/json' })
+        response.end(JSON.stringify(answer))
+      }
+      if (delayMs > 0) setTimeout(reply, delayMs)
+      else reply()
     })
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -47,7 +60,12 @@ async function fakeWhisper(answer = { text: 'hello there' }) {
   return {
     url: `http://127.0.0.1:${address.port}`,
     requests,
-    close: () => new Promise((resolve) => server.close(resolve)),
+    maxActive: () => maxActive,
+    close: () =>
+      new Promise((resolve) => {
+        server.closeAllConnections?.()
+        server.close(resolve)
+      }),
   }
 }
 
@@ -274,6 +292,73 @@ test('the cache does not serve a request without a session', async () => {
       h.service.transcribeMessage(null, 'user:42', '7'),
       (err) => err instanceof ContractError && err.status === 401,
     )
+  } finally {
+    await whisper.close()
+    h.close()
+  }
+})
+
+test('five dictations in flight keep at most three whisper jobs running', async () => {
+  const whisper = await fakeWhisper(undefined, { delayMs: 100 })
+  const h = harness({ url: whisper.url })
+  try {
+    // The page may ask for its own dictation while background transcripts run:
+    // the fourth request waits in line instead of starving the three (§5).
+    const audio = Buffer.alloc(32_000).toString('base64')
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () => h.service.transcribe(TOKEN, audio, 'pcm')),
+    )
+    assert.equal(results.length, 5)
+    assert.ok(results.every((result) => result.text === 'hello there'))
+    // All five reach the provider, but never more than three at the same time.
+    assert.equal(whisper.requests.length, 5)
+    assert.equal(whisper.maxActive(), 3)
+  } finally {
+    await whisper.close()
+    h.close()
+  }
+})
+
+test('one voice message is downloaded and recognized once, whatever its id spelling', async () => {
+  const whisper = await fakeWhisper({ text: 'привет' }, { delayMs: 50 })
+  const voiceCalls = { n: 0 }
+  const h = harness({ url: whisper.url, voiceCalls })
+  try {
+    // `0007` and `7` are the same Telegram message: two screens (or a repeated
+    // tap) must share one download and one whisper call.
+    const [first, second] = await Promise.all([
+      h.service.transcribeMessage(TOKEN, 'user:42', '0007'),
+      h.service.transcribeMessage(TOKEN, 'user:42', '7'),
+    ])
+    assert.deepEqual(first, { text: 'привет' })
+    assert.deepEqual(second, { text: 'привет' })
+    assert.equal(h.voiceCalls.n, 1)
+    assert.equal(whisper.requests.length, 1)
+
+    // The cache is keyed by the normalized id too: the padded spelling reads
+    // it back without another download.
+    const third = await h.service.transcribeMessage(TOKEN, 'user:42', '0007')
+    assert.deepEqual(third, { text: 'привет' })
+    assert.equal(h.voiceCalls.n, 1)
+    assert.equal(whisper.requests.length, 1)
+    assert.equal(h.events.filter((line) => line.event === 'stt.ok').at(-1)?.cached, true)
+  } finally {
+    await whisper.close()
+    h.close()
+  }
+})
+
+test('a recognition that runs out of budget is logged as a timeout, not as unavailable', async () => {
+  const whisper = await fakeWhisper(undefined, { hang: true })
+  const h = harness({ url: whisper.url })
+  try {
+    // The real budget is 12–25 s (tested above); 60 ms plays the same path.
+    await assert.rejects(
+      h.service.recognize(wavOf(Buffer.alloc(32_000)), 60),
+      (err) => err instanceof ContractError && err.code === 'stt' && err.status === 502,
+    )
+    assert.equal(h.event('stt.failed')?.reason, 'timeout')
+    assert.equal(h.event('stt.unavailable'), undefined)
   } finally {
     await whisper.close()
     h.close()

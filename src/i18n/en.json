@@ -30,6 +30,7 @@
   "options.sayVoice": "Say it (voice message)",
   "options.justRead": "Just read",
   "replies.emptyTitle": "NO REPLIES",
+  "replies.loadingHint": "double tap — back",
   "replies.emptyHint": "tap — retry · swipe ↓ — say it",
   "replies.sayItHint": "swipe ↓ — say it",
   "replies.notConfigured": "LLM not configured",

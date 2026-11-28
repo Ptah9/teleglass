@@ -54,12 +54,22 @@ export interface SttServiceDeps {
 /** A Telegram message id is a positive integer. */
 const NUMERIC_ID = /^\d{1,20}$/
 
+/**
+ * whisper.cpp holds every CPU thread for the whole inference: a fourth job in
+ * parallel does not finish sooner, it only makes the first three slower (§5).
+ */
+export const STT_MAX_PARALLEL = 3
+
 export class SttService implements SttApi {
   private readonly config: Config
   private readonly db: Db
   private readonly log: Logger
   private readonly auth: Pick<AuthService, 'sessionId' | 'voiceMessageOf'>
   private readonly convert: (audio: Buffer, mime: string) => Promise<Buffer>
+  private activeRecognitions = 0
+  private readonly recognitionQueue: Array<() => void> = []
+  /** `chatId+messageId` → the job already running, so it is not run twice. */
+  private readonly inFlight = new Map<string, Promise<{ text: string }>>()
 
   constructor(deps: SttServiceDeps) {
     this.config = deps.config
@@ -83,7 +93,9 @@ export class SttService implements SttApi {
       throw new ContractError('stt', 502)
     }
     const started = Date.now()
-    const text = await this.recognize(wav, sttTimeoutMs(durationMs))
+    const text = await this.withRecognitionSlot(() =>
+      this.recognize(wav, sttTimeoutMs(durationMs)),
+    )
     this.log.info('stt.ok', {
       ms: Date.now() - started,
       seconds: Math.round(durationMs / 100) / 10,
@@ -97,9 +109,31 @@ export class SttService implements SttApi {
     chatId: string,
     messageId: string,
   ): Promise<{ text: string }> {
-    this.requireSession(token)
+    const session = this.requireSession(token)
     if (!NUMERIC_ID.test(messageId)) throw new ContractError('unknown', 404)
+    // `0007` and `7` are one Telegram message: one cache key, one job. BigInt
+    // keeps ids past 2^53 exact; Telegram ids are 32-bit, so this is honesty,
+    // not a real case.
+    const id = String(BigInt(messageId))
+    const key = `${session}\n${chatId}\n${id}`
+    const running = this.inFlight.get(key)
+    if (running) return running
 
+    const job = this.recognizeMessage(token, chatId, id)
+    this.inFlight.set(key, job)
+    try {
+      return await job
+    } finally {
+      this.inFlight.delete(key)
+    }
+  }
+
+  /** The body of `transcribeMessage`, shared by everyone waiting on the id. */
+  private async recognizeMessage(
+    token: string | null,
+    chatId: string,
+    messageId: string,
+  ): Promise<{ text: string }> {
     const cached = this.db.getSttCache(chatId, messageId)
     if (cached) {
       // No provider call, no ffmpeg: opening the same voice message again is a
@@ -123,7 +157,9 @@ export class SttService implements SttApi {
       throw new ContractError('stt', 502)
     }
     const durationMs = durationOf(wav, voice.durationSec)
-    const text = await this.recognize(wav, sttTimeoutMs(durationMs))
+    const text = await this.withRecognitionSlot(() =>
+      this.recognize(wav, sttTimeoutMs(durationMs)),
+    )
     try {
       this.db.putSttCache(chatId, messageId, text, Math.round(durationMs / 100) / 10, Date.now())
     } catch {
@@ -139,8 +175,30 @@ export class SttService implements SttApi {
     return { text }
   }
 
-  private requireSession(token: string | null): void {
-    if (this.auth.sessionId(token) === null) throw new ContractError('unknown', 401)
+  private requireSession(token: string | null): string {
+    const session = this.auth.sessionId(token)
+    if (session === null) throw new ContractError('unknown', 401)
+    return session
+  }
+
+  /**
+   * One whisper job at a time per slot, `STT_MAX_PARALLEL` slots. A finished
+   * job hands its slot straight to the next waiter, so the counter never dips
+   * and never exceeds the limit.
+   */
+  private async withRecognitionSlot<T>(job: () => Promise<T>): Promise<T> {
+    if (this.activeRecognitions >= STT_MAX_PARALLEL) {
+      await new Promise<void>((resolve) => this.recognitionQueue.push(resolve))
+    } else {
+      this.activeRecognitions += 1
+    }
+    try {
+      return await job()
+    } finally {
+      const next = this.recognitionQueue.shift()
+      if (next) next()
+      else this.activeRecognitions -= 1
+    }
   }
 
   /**
@@ -165,6 +223,12 @@ export class SttService implements SttApi {
           signal: controller.signal,
         })
       } catch {
+        // The abort is our own timer, not a dead provider: say so in the log,
+        // the phone still gets the same `502 stt`.
+        if (controller.signal.aborted) {
+          this.log.warn('stt.failed', { reason: 'timeout', ms: Date.now() - started })
+          throw new ContractError('stt', 502)
+        }
         // Not reachable at all: the provider is down, not "a bad answer".
         this.log.warn('stt.unavailable', { ms: Date.now() - started })
         throw new ContractError('stt', 502)
@@ -178,7 +242,8 @@ export class SttService implements SttApi {
       try {
         body = await response.json()
       } catch {
-        this.log.warn('stt.failed', { reason: 'shape' })
+        const reason = controller.signal.aborted ? 'timeout' : 'shape'
+        this.log.warn('stt.failed', { reason })
         throw new ContractError('stt', 502)
       }
       const raw = body && typeof body === 'object' ? (body as { text?: unknown }).text : undefined

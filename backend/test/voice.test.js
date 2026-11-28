@@ -185,6 +185,24 @@ test('a voice message is flagged for the page, a plain audio file is not', () =>
   assert.equal(audio.voice, undefined)
 })
 
+test('a voice message longer than 120 s is 400 and never downloaded', async () => {
+  // Same ceiling as our own recording: an incoming note past 120 s is not one
+  // the page should spend a download and a whisper call on.
+  const long = voiceMessage(Number(MESSAGE), true)
+  long.media.document.attributes[0].duration = 121
+  const h = tgHarness({ message: long })
+  try {
+    await assert.rejects(
+      h.service.voiceMessageOf(TOKEN, CHAT, MESSAGE),
+      (err) => err instanceof ContractError && err.status === 400,
+    )
+    assert.ok(!h.calls.includes('download'))
+    assert.equal(h.event('voice.refused')?.seconds, 121)
+  } finally {
+    h.close()
+  }
+})
+
 test('a voice send to a foreign message id is 404 and nothing is uploaded', async () => {
   const h = tgHarness({ historyRows: [] })
   try {

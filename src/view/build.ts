@@ -426,7 +426,9 @@ function repliesView(s: AppState, t: TFunc): View {
 
 /**
  * Waiting for the LLM. Three block lines, no list: an empty REPLIES screen
- * would look like "no options" while the request is still running.
+ * would look like "no options" while the request is still running. The footer
+ * names the one gesture that works — otherwise the screen is a blind wait and
+ * a double tap is the only way out (v0.7.1 §4).
  */
 function repliesLoadingView(t: TFunc): View {
   const texts = textsOf([
@@ -439,7 +441,7 @@ function repliesLoadingView(t: TFunc): View {
       level: LVL.caption,
       capture: true,
     },
-    { id: 'footer', slot: 'footer', content: '', level: LVL.caption },
+    { id: 'footer', slot: 'footer', content: t('replies.loadingHint'), level: LVL.caption },
   ])
   return { shape: shapeOf(texts), texts }
 }
