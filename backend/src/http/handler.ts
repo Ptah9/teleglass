@@ -15,6 +15,7 @@ import {
 } from '../contract.js'
 import type { Logger } from '../log.js'
 import { errorTag } from '../log.js'
+import type { GoogleApi } from '../google/service.js'
 import type { LlmApi } from '../llm/service.js'
 import type { AuthService } from '../service.js'
 import type { SttApi } from '../stt/service.js'
@@ -25,6 +26,7 @@ export interface HandlerDeps {
   llm: LlmApi
   stt: SttApi
   voice: VoiceApi
+  google: GoogleApi
   log: Logger
   corsOrigins: string[]
 }
@@ -88,10 +90,36 @@ async function dispatch(
   const route = `${method} ${path}`
 
   if (method === 'GET') {
+    // The Google grant. `callback` is a browser route: the one-time `state` is
+    // its only credential. `start` needs the session to create that state, and
+    // a browser tab cannot carry our bearer header — so the WebView asks for the
+    // URL as JSON (it sets Accept: application/json) and opens it itself; a
+    // direct navigation still gets the 302 the contract promises.
+    if (path === '/google/start') {
+      const url = deps.google.start(token).url
+      return wantsJson(request) ? json(200, { url }) : redirect(url)
+    }
+    if (path === '/google/callback') {
+      const result = await deps.google.callback(queryOf(request.path))
+      return html(result.status, result.html)
+    }
+    if (path === '/google/status') return json(200, deps.google.status(token))
+    if (path === '/google/freebusy') {
+      const query = queryOf(request.path)
+      return json(
+        200,
+        await deps.google.freeBusy(token, query.get('from'), query.get('to')),
+      )
+    }
+
     const chatId = messagesPath(path)
     if (chatId !== null) return json(200, await deps.auth.messages(token, chatId))
   }
 
+  if (method === 'DELETE' && path === '/google') {
+    await deps.google.disconnect(token)
+    return json(200, { ok: true })
+  }
   if (method === 'POST') {
     const action = chatActionPath(path)
     if (action !== null) {
@@ -214,6 +242,34 @@ async function dispatch(
       return json(200, await deps.llm.replies(token, chatId, messageId))
     }
 
+    case 'POST /llm/replies/calendar': {
+      const body = parseJson(request.body)
+      const chatId = requireString(body, 'chatId')
+      const messageId = requireString(body, 'messageId')
+      if (chatId.length > 96 || messageId.length > 32) throw new ContractError('unknown')
+      return json(200, await deps.llm.calendarReplies(token, chatId, messageId))
+    }
+
+    case 'POST /google/event': {
+      // The window comes from the first LLM answer, not from the option text:
+      // a missing or unparseable `from`/`to` is a client bug (400), never a
+      // "today at some time" guess.
+      const body = parseJson(request.body)
+      const chatId = requireString(body, 'chatId')
+      const messageId = requireString(body, 'messageId')
+      if (chatId.length > 96 || messageId.length > 32) throw new ContractError('unknown')
+      return json(
+        200,
+        await deps.google.createEvent(token, {
+          chatId,
+          messageId,
+          title: requireString(body, 'title'),
+          from: requireString(body, 'from'),
+          to: requireString(body, 'to'),
+        }),
+      )
+    }
+
     default:
       return json(404, { error: 'unknown' satisfies AuthErrorCode })
   }
@@ -246,6 +302,34 @@ function noContent(): OutgoingResponse {
     headers: { 'Cache-Control': 'no-store' },
     body: '',
   }
+}
+
+/** `/google/start`: the browser leaves our origin, so no JSON body. */
+function redirect(location: string): OutgoingResponse {
+  return {
+    status: 302,
+    headers: { Location: location, 'Cache-Control': 'no-store' },
+    body: '',
+  }
+}
+
+/** `/google/callback`: a page for the person, not for the app. */
+function html(status: number, body: string): OutgoingResponse {
+  return {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    },
+    body,
+  }
+}
+
+/** `/google/start` and `/google/callback` are the only routes with a query. */
+function queryOf(raw: string): URLSearchParams {
+  const index = raw.indexOf('?')
+  return new URLSearchParams(index < 0 ? '' : raw.slice(index + 1))
 }
 
 function routePath(raw: string): string {
@@ -316,6 +400,11 @@ function bearer(request: IncomingRequest): string | null {
   if (!raw) return null
   const match = /^Bearer\s+(\S+)$/i.exec(raw.trim())
   return match?.[1] ?? null
+}
+
+/** The WebView always sends `Accept: application/json`; a browser tab does not. */
+function wantsJson(request: IncomingRequest): boolean {
+  return (header(request, 'accept') ?? '').includes('application/json')
 }
 
 function corsHeaders(origins: string[], origin: string | null): Record<string, string> {

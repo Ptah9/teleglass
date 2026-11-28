@@ -44,6 +44,7 @@ interface DemoSent {
 const demoSent: DemoSent[] = []
 const demoRead: Record<string, true> = {}
 let demoSentSeq = 0
+let demoEventSeq = 0
 
 export interface DemoApiOptions {
   /**
@@ -331,12 +332,46 @@ export function createDemoApi(options: DemoApiOptions = {}): Api {
       throw new AuthError('llm')
     },
 
+    async calendarReplies() {
+      return { replies: [] }
+    },
+
     async llmModels(): Promise<LlmModels> {
       await sleep(120)
       return {
         models: LLM_MODELS.map((model) => ({ id: model.id, label: model.label })),
         current: DEFAULT_LLM_MODEL,
       }
+    },
+
+    // The demo has no Google: the block says "not connected" and pressing
+    // Connect fails honestly instead of showing a fake consent link.
+    async googleStatus() {
+      await sleep(120)
+      return { connected: false, expiresAt: null, scopes: [] }
+    },
+
+    async googleStart(): Promise<{ url: string }> {
+      await sleep(200)
+      network()
+    },
+
+    async googleDisconnect(): Promise<void> {
+      await sleep(120)
+    },
+
+    async createEvent(input) {
+      // `?demo=event-error` reaches NOT CREATED without a backend, the same way
+      // `send-error` reaches OFFLINE. The window itself is never echoed.
+      await sleep(hasDemoFlag('event-error') ? 900 : 450)
+      if (hasDemoFlag('event-error')) throw new AuthError('send')
+      const chat = MOCK_CHATS.find((item) => item.id === input.chatId)
+      if (!chat || !chat.messages.some((message) => message.id === input.messageId)) {
+        throw new AuthError('unknown', undefined, 404)
+      }
+      demoEventSeq += 1
+      // The demo has no calendar: the answer carries an id and nothing to open.
+      return { id: `demo-event-${demoEventSeq}`, htmlLink: '' }
     },
   }
 }

@@ -68,12 +68,47 @@ export interface MessageSummary {
   voice?: boolean
 }
 
-/** What the LLM returns for one message (v0.5). */
+/** The window the model asks about when a reply depends on the calendar. */
+export interface CalendarWindow {
+  from: string
+  to: string
+}
+
+/** What the LLM returns for one message (v0.5, calendar-aware in v0.8). */
 export interface LlmReply {
   /** ≤ 90 chars, word boundary; empty for a message that fits the CHAT body. */
   summary: string
-  /** Exactly three options, each ≤ 120 chars, no numbering. */
+  /** One or two options, each ≤ 120 chars, no numbering. */
   replies: string[]
+  /** Non-empty only when the conversation asks about time or a meeting. */
+  calendar: CalendarWindow | null
+}
+
+/** The calendar-aware wave: zero or one more option on top of the first two. */
+export interface CalendarReplies {
+  replies: string[]
+}
+
+/** One busy interval from `freeBusy`, ISO with an offset. */
+export interface BusyInterval {
+  from: string
+  to: string
+}
+
+/** T3's Google block. Never carries a token. */
+export interface GoogleStatus {
+  connected: boolean
+  /** ISO of the refresh-token expiry (7 days while the app is in Testing). */
+  expiresAt: string | null
+  scopes: string[]
+  /** The grant was revoked by Google: the phone must connect again. */
+  needsAuth?: boolean
+}
+
+/** What `/google/event` answers: the glasses show only the day and time. */
+export interface CreatedEvent {
+  id: string
+  htmlLink: string
 }
 
 export interface LlmModelInfo {

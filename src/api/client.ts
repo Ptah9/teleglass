@@ -4,7 +4,10 @@ import {
   type AudioFormat,
   type AuthErrorCode,
   type AuthState,
+  type CalendarWindow,
   type ChatSummary,
+  type CreatedEvent,
+  type GoogleStatus,
   type Health,
   type LlmModels,
   type LlmReply,
@@ -36,7 +39,11 @@ import {
  *   PUT    /settings               { lang, quickReply, tone, selectedChats, llmModel }
  *   POST   /llm/key      {apiKey}  → the backend validates and stores the key
  *   POST   /llm/replies  {chatId, messageId} → { summary, replies }
+ *   POST   /llm/replies/calendar {chatId, messageId} → { replies }
  *   GET    /llm/models             → { models, current }
+ *   GET    /google/status          → { connected, expiresAt, scopes, needsAuth? }
+ *   GET    /google/start           → { url } (asked as JSON, opened by the phone)
+ *   DELETE /google                 → revoke at Google and forget the token
  *
  * The LLM key travels one way: into the backend. It is never written to
  * localStorage and never comes back through this client.
@@ -73,6 +80,16 @@ const TRANSCRIBE_TIMEOUT_MS = 43_000
  * error for a message that is still on its way.
  */
 const VOICE_TIMEOUT_MS = 21_000
+/**
+ * v0.8: the first wave waits for the Telegram context, the week's busy cache
+ * (first time only) and the 8 s provider budget. The actions are already on
+ * screen, so a slow request costs only the variants.
+ */
+const REPLIES_TIMEOUT_MS = 16_000
+/** The calendar wave rebuilds the prompt, reads the week cache and gets 6 s. */
+const CALENDAR_REPLIES_TIMEOUT_MS = 13_000
+/** Google's insert is one request; the glasses must not hang on a dead network. */
+const EVENT_TIMEOUT_MS = 10_000
 /**
  * A request came back 401: the token is dead or the Telegram session is gone.
  * The app listens for this and drops the "connected" flag; the client cannot
@@ -410,11 +427,29 @@ export function createRealApi(base: string): Api {
     },
 
     async replies(chatId, messageId) {
-      const body = await request<unknown>(base, '/llm/replies', {
-        method: 'POST',
-        body: JSON.stringify({ chatId, messageId }),
-      })
+      const body = await request<unknown>(
+        base,
+        '/llm/replies',
+        { method: 'POST', body: JSON.stringify({ chatId, messageId }) },
+        REPLIES_TIMEOUT_MS,
+      )
       return asReply(body)
+    },
+
+    async calendarReplies(chatId, messageId) {
+      const body = await request<unknown>(
+        base,
+        '/llm/replies/calendar',
+        { method: 'POST', body: JSON.stringify({ chatId, messageId }) },
+        CALENDAR_REPLIES_TIMEOUT_MS,
+      )
+      const raw = body && typeof body === 'object' ? (body as Record<string, unknown>) : {}
+      const rows = Array.isArray(raw.replies) ? raw.replies : []
+      const replies: string[] = []
+      for (const item of rows) {
+        if (typeof item === 'string' && item.trim().length > 0) replies.push(item)
+      }
+      return { replies: replies.slice(0, 1) }
     },
 
     async llmModels(): Promise<LlmModels> {
@@ -430,6 +465,51 @@ export function createRealApi(base: string): Api {
         : []
       return { models, current: typeof raw.current === 'string' ? raw.current : '' }
     },
+
+    // ---- Google Calendar (T3) -------------------------------------------
+
+    async googleStatus(): Promise<GoogleStatus> {
+      const body = await request<unknown>(base, '/google/status')
+      const raw = body && typeof body === 'object' ? (body as Record<string, unknown>) : {}
+      const scopes = Array.isArray(raw.scopes)
+        ? raw.scopes.filter((scope): scope is string => typeof scope === 'string')
+        : []
+      return {
+        connected: raw.connected === true,
+        expiresAt: typeof raw.expiresAt === 'string' ? raw.expiresAt : null,
+        scopes,
+        ...(raw.needsAuth === true ? { needsAuth: true } : {}),
+      }
+    },
+
+    async googleStart(): Promise<{ url: string }> {
+      // `request` sends `Accept: application/json`, so the backend answers the
+      // URL as JSON instead of redirecting a browser tab we cannot give a bearer.
+      const body = await request<unknown>(base, '/google/start')
+      const url =
+        body && typeof body === 'object' ? (body as Record<string, unknown>).url : undefined
+      if (typeof url !== 'string' || !/^https:\/\//.test(url)) throw new AuthError('unknown')
+      return { url }
+    },
+
+    async googleDisconnect(): Promise<void> {
+      await request(base, '/google', { method: 'DELETE' })
+    },
+
+    async createEvent(input): Promise<CreatedEvent> {
+      const body = await request<unknown>(
+        base,
+        '/google/event',
+        { method: 'POST', body: JSON.stringify(input) },
+        EVENT_TIMEOUT_MS,
+      )
+      const raw = body && typeof body === 'object' ? (body as Record<string, unknown>) : {}
+      if (typeof raw.id !== 'string' || raw.id.length === 0) throw new AuthError('unknown')
+      return {
+        id: raw.id,
+        htmlLink: typeof raw.htmlLink === 'string' ? raw.htmlLink : '',
+      }
+    },
   }
 }
 
@@ -444,18 +524,29 @@ function asSent(body: unknown, code: AuthErrorCode): { id: string; at: string } 
 }
 
 /**
- * Exactly three non-empty options or an `llm` error. A blank array is a failure
- * on the glasses, not "no suggestions": the screen must not dress it up.
+ * One or two non-empty options plus the calendar claim. A server-generated
+ * contract error is an `llm` failure; the screen keeps its actions and shows
+ * no variants.
  */
 function asReply(body: unknown): LlmReply {
   if (!body || typeof body !== 'object') throw new AuthError('llm')
   const raw = body as Record<string, unknown>
   if (typeof raw.summary !== 'string') throw new AuthError('llm')
-  if (!Array.isArray(raw.replies) || raw.replies.length !== 3) throw new AuthError('llm')
+  if (!Array.isArray(raw.replies) || raw.replies.length < 1 || raw.replies.length > 2) {
+    throw new AuthError('llm')
+  }
   const replies: string[] = []
   for (const item of raw.replies) {
     if (typeof item !== 'string' || item.trim().length === 0) throw new AuthError('llm')
     replies.push(item)
   }
-  return { summary: raw.summary, replies }
+  return { summary: raw.summary, replies, calendar: asCalendar(raw.calendar) }
+}
+
+function asCalendar(value: unknown): CalendarWindow | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const from = (value as Record<string, unknown>).from
+  const to = (value as Record<string, unknown>).to
+  if (typeof from !== 'string' || typeof to !== 'string') return null
+  return { from, to }
 }

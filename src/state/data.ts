@@ -17,6 +17,15 @@ function stampAt(hhmm: string, daysAgo = 0): string {
   return d.toISOString()
 }
 
+/** A future meeting window for the demo: it must never age into the past. */
+function windowAt(hhmm: string, daysAhead: number, minutes: number): { from: string; to: string } {
+  const [h, m] = hhmm.split(':').map(Number)
+  const from = new Date(LOADED)
+  from.setDate(from.getDate() + daysAhead)
+  from.setHours(h ?? 0, m ?? 0, 0, 0)
+  return { from: from.toISOString(), to: new Date(from.getTime() + minutes * 60_000).toISOString() }
+}
+
 /**
  * v0.1 mock data. No connections: all of Telegram is here.
  *
@@ -43,6 +52,9 @@ export const MOCK_CHATS: MockChat[] = [
         at: stampAt("19:31"),
         text: 'He wants to move the meeting to 18:00.',
         replies: ['Yes, 18:00 works', 'Suggest another time', 'Not today, sorry'],
+        // The demo of v0.8.2: the first answer named a window, so REPLIES gets
+        // the "Create event" row. A real answer brings this from the backend.
+        calendar: windowAt('18:00', 1, 60),
       },
       {
         id: 'ivan-2',

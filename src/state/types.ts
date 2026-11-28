@@ -43,7 +43,7 @@ export type AppEvent =
   | { type: 'feed'; status: FeedStatus; chats: MockChat[] | null; merge?: boolean }
   /**
    * The WebView fetched reply options for one message. `null`-ish (`ok: false`)
-   * is an honest failure: the message keeps an empty list and REPLIES says so.
+   * is an honest failure: the message keeps an empty list and the actions stay.
    */
   | {
       type: 'llmReplies'
@@ -51,6 +51,18 @@ export type AppEvent =
       messageId: string
       ok: boolean
       summary: string
+      replies: string[]
+      /** The window the model asked about; null when the reply needs no calendar. */
+      calendar: { from: string; to: string } | null
+    }
+  /**
+   * The calendar-aware wave: zero or one more option, appended after the first
+   * ones. It never changes what is already on screen.
+   */
+  | {
+      type: 'llmCalendarReplies'
+      chatId: string
+      messageId: string
       replies: string[]
     }
   /**
@@ -92,6 +104,11 @@ export type AppEvent =
       ok: boolean
       text: string
     }
+  /**
+   * The WebView created (or refused to create) the meeting. The attempt is
+   * named by `chatId#messageId`, so a late answer cannot land on another one.
+   */
+  | { type: 'eventResult'; chatId: string; messageId: string; ok: boolean }
   /** A transcript arrived for an incoming voice message of the feed. */
   | { type: 'incomingTranscript'; chatId: string; messageId: string; ok: boolean; text: string }
   | { type: 'tick'; now: number }
@@ -105,10 +122,18 @@ export interface MockMessage {
   summary?: string
   /** Empty array = NO REPLIES screen. */
   replies: string[]
+  /**
+   * The window the first LLM answer asked about (v0.8). It is the only source
+   * of the meeting time: the option text is never parsed, so a reply like
+   * "давай после 15:35" cannot be read as a start time.
+   */
+  calendar?: { from: string; to: string }
   /** Telegram's own id inside the chat; absent for demo messages. */
   remoteId?: string
   /** The LLM already answered (possibly with nothing). `true` = no retry loop. */
   repliesReady?: boolean
+  /** The first wave is requested and has not arrived yet: the "thinking" row. */
+  repliesPending?: boolean
   /** A voice note: the page asks the backend for its transcript once. */
   voice?: boolean
   /** One transcript attempt is over (success or failure); do not ask again. */
@@ -143,10 +168,36 @@ export type Screen =
   /** Entered a chat with nothing unread (ux-flow «Пустой чат и пустой список»). */
   | { kind: 'chatEmpty'; chatId: string }
   | { kind: 'fulltext'; chatId: string; msgIndex: number }
+  /** Actions from the first frame; variants are appended as they arrive. */
   | { kind: 'replies'; chatId: string; msgIndex: number; sel: number }
-  /** Waiting for the LLM: three skeleton lines, not an empty screen. */
-  | { kind: 'repliesLoading'; chatId: string; msgIndex: number }
-  | { kind: 'repliesEmpty'; chatId: string; msgIndex: number }
+  /** The meeting from the reply's window: tap creates, double tap goes back. */
+  | {
+      kind: 'eventConfirm'
+      chatId: string
+      msgIndex: number
+      messageId: string
+      from: string
+      to: string
+    }
+  /** `events.insert` is in flight; like SENDING, no gestures. */
+  | {
+      kind: 'eventSending'
+      chatId: string
+      msgIndex: number
+      messageId: string
+      from: string
+      to: string
+    }
+  /** EVENT CREATED / NOT CREATED; `ok: false` keeps the window for a retry. */
+  | {
+      kind: 'eventResult'
+      chatId: string
+      msgIndex: number
+      messageId: string
+      from: string
+      to: string
+      ok: boolean
+    }
   | {
       kind: 'confirm'
       chatId: string

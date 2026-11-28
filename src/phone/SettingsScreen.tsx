@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import { HEALTH_EVENT } from '../api/client'
-import type { Health, LlmModelInfo, StatusLevel } from '../api/types'
+import type { GoogleStatus, Health, LlmModelInfo, StatusLevel } from '../api/types'
 import type { Lang, TFunc } from '../i18n'
 import { LLM_MODELS, modelLabel } from '../store/llm'
 import { QUICK_REPLY_MAX, type Settings, type Tone } from '../store/settings'
@@ -13,7 +13,7 @@ import {
   Sheet,
   TextArea,
 } from './components'
-import { clockTime } from './format'
+import { clockTime, dayMonth } from './format'
 import { CheckIcon } from './icons'
 
 /**
@@ -62,6 +62,15 @@ export function SettingsScreen({
   const [models, setModels] = useState<LlmModelInfo[]>(() =>
     LLM_MODELS.map((model) => ({ id: model.id, label: model.label })),
   )
+
+  // The Google grant lives on the backend: the phone keeps the status, never a
+  // token. `null` is "not asked yet"; an error keeps the last known status.
+  const [google, setGoogle] = useState<GoogleStatus | null>(null)
+  const [googleBusy, setGoogleBusy] = useState(false)
+  const [googleError, setGoogleError] = useState(false)
+  const [googleUrl, setGoogleUrl] = useState<string | null>(null)
+  const [googleCopied, setGoogleCopied] = useState(false)
+  const googleLinkRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     let stop = false
@@ -122,6 +131,80 @@ export function SettingsScreen({
       stop = true
     }
   }, [])
+
+  // The Google status is asked on open and when the window comes back: that is
+  // exactly when the person returns from the consent page in another browser.
+  // No interval: a status left open overnight must not keep asking.
+  useEffect(() => {
+    let stop = false
+    const load = () => {
+      api
+        .googleStatus()
+        .then((next) => {
+          if (!stop) setGoogle(next)
+        })
+        .catch(() => {
+          // Keep whatever we knew: a dropped request is not "not connected".
+        })
+    }
+    load()
+    const onFocus = () => load()
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') load()
+    }
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      stop = true
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [])
+
+  async function connectGoogle() {
+    if (googleBusy) return
+    setGoogleBusy(true)
+    setGoogleError(false)
+    setGoogleCopied(false)
+    try {
+      const { url } = await api.googleStart()
+      // Text, not `window.open`: Google refuses to sign in inside the Even
+      // WebView, and `localhost:8787` there points at the phone.
+      setGoogleUrl(url)
+    } catch {
+      setGoogleError(true)
+    } finally {
+      setGoogleBusy(false)
+    }
+  }
+
+  async function disconnectGoogle() {
+    if (googleBusy) return
+    setGoogleBusy(true)
+    setGoogleError(false)
+    try {
+      await api.googleDisconnect()
+      setGoogle({ connected: false, expiresAt: null, scopes: [] })
+      setGoogleUrl(null)
+      setGoogleCopied(false)
+    } catch {
+      setGoogleError(true)
+    } finally {
+      setGoogleBusy(false)
+    }
+  }
+
+  async function copyGoogleLink() {
+    if (!googleUrl) return
+    try {
+      await navigator.clipboard.writeText(googleUrl)
+      setGoogleCopied(true)
+    } catch {
+      // An old WebView without clipboard permission: select the field so the
+      // person can copy it by hand instead of getting a silent no-op.
+      googleLinkRef.current?.select()
+    }
+  }
 
   const toneOptions: { value: Tone; label: string }[] = [
     { value: 'short', label: t('phone.settings.tone.short') },
@@ -276,6 +359,58 @@ export function SettingsScreen({
               <span>{t('phone.llm.model')}</span>
               <span className="picker-trigger__value">{currentModelLabel}</span>
             </button>
+          </div>
+        </section>
+
+        <section className="section">
+          <h2 className="section__label">{t('phone.google.title')}</h2>
+          <div className="card">
+            <p className="body">
+              {google === null
+                ? t('phone.common.loading')
+                : google.connected
+                  ? t('phone.google.connected', {
+                      date: google.expiresAt ? dayMonth(google.expiresAt) : '—',
+                    })
+                  : google.needsAuth
+                    ? t('phone.google.needsAuth')
+                    : t('phone.google.off')}
+            </p>
+
+            <div className="llm-actions">
+              {google?.connected ? (
+                <Button variant="secondary" busy={googleBusy} onClick={() => void disconnectGoogle()}>
+                  {t('phone.google.disconnect')}
+                </Button>
+              ) : (
+                <Button busy={googleBusy} onClick={() => void connectGoogle()}>
+                  {t('phone.google.connect')}
+                </Button>
+              )}
+            </div>
+
+            {googleUrl ? (
+              <div className="stack stack--same google-link">
+                <label className="llm-label" htmlFor="google-link">
+                  {t('phone.google.link')}
+                </label>
+                <input
+                  id="google-link"
+                  ref={googleLinkRef}
+                  className="field"
+                  readOnly
+                  spellCheck={false}
+                  value={googleUrl}
+                  onFocus={(e) => e.currentTarget.select()}
+                />
+                <Button variant="secondary" onClick={() => void copyGoogleLink()}>
+                  {t(googleCopied ? 'phone.google.copied' : 'phone.google.copy')}
+                </Button>
+                <p className="detail dim">{t('phone.google.hint')}</p>
+              </div>
+            ) : null}
+
+            {googleError ? <p className="error-text">{t('phone.common.actionFailed')}</p> : null}
           </div>
         </section>
 

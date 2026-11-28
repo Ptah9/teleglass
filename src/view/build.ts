@@ -1,9 +1,16 @@
 import type { TFunc } from '../i18n'
-import { chatById, chatLabel, unreadMsgs, visibleChats } from '../state/reducer'
+import {
+  chatById,
+  chatLabel,
+  eventWindowOf,
+  unreadMsgs,
+  visibleChats,
+} from '../state/reducer'
 import type { AppState, Screen } from '../state/types'
 import { clipLines, cutBytes, cutChars, cutToChars, cutToPx, byteLength, lineCount, textWidth } from '../state/wrap'
 import * as LINES from '../state/limits'
 import { stamp } from './stamp'
+import { eventStamp } from './event-stamp'
 import { BORDER, LIST_ROWS, LIST_ROW, LVL, SLOT } from './geometry'
 
 /**
@@ -62,6 +69,12 @@ export interface View {
 const BODY_LINES = LINES.BODY_LINES
 const SUMMARY_LINES = LINES.SUMMARY_LINES
 const FULLTEXT_MAX_CHARS = LINES.FULLTEXT_MAX_CHARS
+/**
+ * A container above 1000 characters makes the SDK reject the whole page — the
+ * screen then simply does not appear. Dictated replies and transcripts are the
+ * only bodies that can get there, and they are cut here rather than dropped.
+ */
+const bodyText = (text: string): string => cutToChars(text, FULLTEXT_MAX_CHARS).text
 /** A list row is capped at 64 characters (design-system.md §2, display.md). */
 const LIST_ITEM_CHARS = 64
 /**
@@ -142,10 +155,12 @@ export function buildView(s: AppState, t: TFunc): View {
       return fulltextView(s, t)
     case 'replies':
       return repliesView(s, t)
-    case 'repliesLoading':
-      return repliesLoadingView(t)
-    case 'repliesEmpty':
-      return repliesEmptyView(s, t)
+    case 'eventConfirm':
+      return eventConfirmView(s, t)
+    case 'eventSending':
+      return eventSendingView(s, t)
+    case 'eventResult':
+      return eventResultView(s, t)
     case 'confirm':
       return confirmView(s, t)
     case 'quickConfirm':
@@ -387,24 +402,26 @@ function fulltextView(s: AppState, t: TFunc): View {
 
 function repliesView(s: AppState, t: TFunc): View {
   const scr = s.screen
-  if (scr.kind !== 'replies') return repliesEmptyView(s, t)
+  if (scr.kind !== 'replies') return chatsView(s, t)
   const chat = chatById(s, scr.chatId)
   const msg = chat ? unreadMsgs(chat, s.read)[scr.msgIndex] : undefined
-  if (!msg || msg.replies.length === 0) return repliesEmptyView(s, t)
+  if (!msg) return chatsView(s, t)
 
-  // Three fixed rows after the LLM options: dictate a text reply, record a voice
-  // note, mark the message read. The first one is the mandatory second way into
-  // voice (design-system.md §5.1): the OS may take the long press for its own
-  // menu, the tap always remains.
+  // v0.8: the two say-it rows are available before the model answers, the
+  // variants are appended as they arrive, "just read" stays at the bottom.
+  // While the first wave is in flight one disabled "thinking" row sits where
+  // the variants will appear: the screen is never empty and never a skeleton.
   const items = [
+    cutBytes(t('options.sayText'), LIST_ITEM_BYTES),
+    cutBytes(t('options.sayVoice'), LIST_ITEM_BYTES),
     ...msg.replies.map((reply) =>
       cutBytes(
         cutToPx(cutChars(reply, LIST_ITEM_CHARS), SLOT.body.w - 24),
         LIST_ITEM_BYTES,
       ),
     ),
-    cutBytes(t('options.sayText'), LIST_ITEM_BYTES),
-    cutBytes(t('options.sayVoice'), LIST_ITEM_BYTES),
+    ...(msg.repliesPending ? [cutBytes(t('replies.thinking'), LIST_ITEM_BYTES)] : []),
+    ...(eventWindowOf(msg) ? [cutBytes(t('options.createEvent'), LIST_ITEM_BYTES)] : []),
     cutBytes(t('options.justRead'), LIST_ITEM_BYTES),
   ]
 
@@ -418,50 +435,84 @@ function repliesView(s: AppState, t: TFunc): View {
     ...listRect(items.length),
     items,
     // All rows are reachable: the native list scrolls its 4-row window, as in
-    // CHATS. Clamping to LIST_ROWS would make the last two rows untappable.
+    // CHATS. Clamping to LIST_ROWS would make the last rows untappable.
     sel: Math.min(Math.max(scr.sel, 0), items.length - 1),
   }
   return { shape: shapeOf(texts, list), texts, list }
 }
 
-/**
- * Waiting for the LLM. Three block lines, no list: an empty REPLIES screen
- * would look like "no options" while the request is still running. The footer
- * names the one gesture that works — otherwise the screen is a blind wait and
- * a double tap is the only way out (v0.7.1 §4).
- */
-function repliesLoadingView(t: TFunc): View {
+// ---------------------------------------------------------------------------
+// The meeting from the reply's window (v0.8.2): confirm → created / not created.
+// ---------------------------------------------------------------------------
+
+/** `Ivan · пн 30.11 12:00–13:00` — the chat and the window, nothing invented. */
+function eventLine(s: AppState, chatId: string, from: string, to: string): string {
+  const chat = chatById(s, chatId)
+  const person = chat ? cutChars(chat.person, 40) : ''
+  const when = eventStamp(from, to, s.lang)
+  return person.length > 0 && when.length > 0 ? `${person} · ${when}` : when || person
+}
+
+function eventConfirmView(s: AppState, t: TFunc): View {
+  const scr = s.screen
+  if (scr.kind !== 'eventConfirm') return chatsView(s, t)
   const texts = textsOf([
-    { id: 'title', slot: 'title', content: t('options.title'), level: LVL.main },
+    { id: 'title', slot: 'title', content: t('event.confirm'), level: LVL.main },
     dividerSpec('divider'),
     {
       id: 'body',
       slot: 'body',
-      content: '▄▄▄▄▄▄▄▄▄▄▄▄▄▄\n▄▄▄▄▄▄▄▄\n▄▄▄▄▄▄▄▄▄▄▄',
-      level: LVL.caption,
+      content: eventLine(s, scr.chatId, scr.from, scr.to),
+      level: LVL.body,
       capture: true,
     },
-    { id: 'footer', slot: 'footer', content: t('replies.loadingHint'), level: LVL.caption },
+    { id: 'footer', slot: 'footer', content: t('event.hint'), level: LVL.caption },
   ])
   return { shape: shapeOf(texts), texts }
 }
 
-function repliesEmptyView(s: AppState, t: TFunc): View {
-  // Without a key the screen says what is missing instead of offering "retry"
-  // on a request that cannot succeed (§6 of the task).
-  const body = s.llmConfigured ? ' ' : t('replies.notConfigured')
+function eventSendingView(s: AppState, t: TFunc): View {
+  const scr = s.screen
+  if (scr.kind !== 'eventSending') return chatsView(s, t)
+  // Same composition as SENDING: the window stays on screen, the footer names
+  // the wait instead of offering gestures that do nothing.
   const texts = textsOf([
-    { id: 'title', slot: 'title', content: t('replies.emptyTitle'), level: LVL.main },
+    { id: 'title', slot: 'title', content: t('event.confirm'), level: LVL.main },
     dividerSpec('divider'),
-    { id: 'body', slot: 'body', content: body, level: LVL.body, capture: true },
     {
-      id: 'footer',
-      slot: 'footer',
-      // Without a model "retry" cannot succeed, but saying it still can: the
-      // footer offers only the gesture that works.
-      content: s.llmConfigured ? t('replies.emptyHint') : t('replies.sayItHint'),
-      level: LVL.caption,
+      id: 'body',
+      slot: 'body',
+      content: eventLine(s, scr.chatId, scr.from, scr.to),
+      level: LVL.body,
+      capture: true,
     },
+    { id: 'sub', slot: 'sub', content: t('chats.sending'), level: LVL.caption },
+    { id: 'footer', slot: 'footer', content: '', level: LVL.caption },
+  ])
+  return { shape: shapeOf(texts), texts }
+}
+
+function eventResultView(s: AppState, t: TFunc): View {
+  const scr = s.screen
+  if (scr.kind !== 'eventResult') return chatsView(s, t)
+  const texts = textsOf([
+    {
+      id: 'title',
+      slot: 'title',
+      content: t(scr.ok ? 'event.done' : 'event.failed'),
+      level: LVL.main,
+    },
+    dividerSpec('divider'),
+    {
+      id: 'body',
+      slot: 'body',
+      content: eventLine(s, scr.chatId, scr.from, scr.to),
+      level: LVL.body,
+      capture: true,
+    },
+    // Created: the tap leaves for the chats. Not created: the same footer as
+    // the confirmation, because the tap retries the same window.
+    { id: 'footer', slot: 'footer', content: t(scr.ok ? 'sent.hint' : 'event.hint'), level: LVL.caption },
   ])
   return { shape: shapeOf(texts), texts }
 }
@@ -480,7 +531,7 @@ function confirmView(s: AppState, t: TFunc): View {
   const texts = textsOf([
     { id: 'title', slot: 'title', content: t('confirm.title'), level: LVL.main },
     dividerSpec('divider'),
-    { id: 'body', slot: 'body', content: `"${scr.reply}"`, level: LVL.body, capture: true },
+    { id: 'body', slot: 'body', content: bodyText(`"${scr.reply}"`), level: LVL.body, capture: true },
     { id: 'sub', slot: 'sub', content: to, level: LVL.caption },
     { id: 'footer', slot: 'footer', content: t('confirm.hint'), level: LVL.caption },
   ])
@@ -541,7 +592,7 @@ function sendingView(s: AppState, t: TFunc): View {
     {
       id: 'body',
       slot: 'body',
-      content: voice ? t('voice.body') : `"${scr.reply}"`,
+      content: voice ? t('voice.body') : bodyText(`"${scr.reply}"`),
       level: LVL.body,
       capture: true,
     },
@@ -564,7 +615,7 @@ function sentView(s: AppState, t: TFunc): View {
     {
       id: 'body',
       slot: 'body',
-      content: scr.voice ? t('voice.body') : `"${scr.reply}"`,
+      content: scr.voice ? t('voice.body') : bodyText(`"${scr.reply}"`),
       level: LVL.body,
       capture: true,
     },
@@ -654,7 +705,7 @@ function heardView(s: AppState, t: TFunc): View {
   const texts = textsOf([
     { id: 'title', slot: 'title', content: t('voice.heard.title'), level: LVL.main },
     dividerSpec('divider'),
-    { id: 'body', slot: 'body', content: scr.text, level: LVL.body, capture: true },
+    { id: 'body', slot: 'body', content: bodyText(scr.text), level: LVL.body, capture: true },
     { id: 'sub', slot: 'sub', content: '', level: LVL.caption },
     {
       id: 'footer',

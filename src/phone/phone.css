@@ -980,3 +980,9 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+/* The consent link sits under the Connect button: it is a result of the tap,
+   not a permanent field, so it keeps the same cross gap as other actions. */
+.google-link {
+  margin-top: var(--gap-cross);
+}

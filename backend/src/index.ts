@@ -7,6 +7,7 @@
 
 import { loadConfig, type Config } from './config.js'
 import { Db } from './db.js'
+import { GoogleService } from './google/service.js'
 import { createHttpServer } from './http/server.js'
 import { LlmService } from './llm/service.js'
 import { Logger, describeError } from './log.js'
@@ -41,11 +42,20 @@ async function main(): Promise<void> {
   const auth = new TelegramAuthService({ config, db, clients, log })
   auth.boot()
 
-  const llm = new LlmService({ config, db, log, auth })
+  const google = new GoogleService({ config, db, log, auth })
+  const llm = new LlmService({ config, db, log, auth, google })
   const stt = new SttService({ config, db, log, auth })
   const voice = new VoiceService({ log, auth })
 
-  const server = createHttpServer({ auth, llm, stt, voice, log, corsOrigins: config.corsOrigins })
+  const server = createHttpServer({
+    auth,
+    llm,
+    stt,
+    voice,
+    google,
+    log,
+    corsOrigins: config.corsOrigins,
+  })
   let listening = false
   // A failed bind is the most common way this process dies (`EADDRINUSE` when
   // the port is taken). Say why, in words a person can act on, and exit.

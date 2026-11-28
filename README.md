@@ -5,7 +5,25 @@ pick with a gesture → confirm → send. One WebView serves both surfaces: the
 phone (login and settings) and the glasses (a render target driven by Even Hub
 containers).
 
-**v0.7.0 — voice.** The glasses microphone records, whisper.cpp on our backend
+**v0.8.2 — a meeting from a reply.** When the first answer names a time window
+(`calendar: {from,to}`), REPLY gets a `Create event` row: tap → `CREATE EVENT?`
+with the chat and the window → `POST /google/event` inserts it into the primary
+Google Calendar and the glasses say `EVENT CREATED`. The time is never parsed
+from the option text; the event carries no attendees; the same message and
+window are one event (`iCalUID`), so a second tap returns the existing one.
+
+**v0.8.1 - the Google block in T3.** Settings shows the grant (`Подключено · до
+05.12` / `Не подключено` / `Нужно разрешить заново`), hands out the consent link as
+text with `Копировать` (Google's sign-in does not work inside the Even WebView),
+and can revoke it. The status is re-asked on open and when the window regains
+focus. Reconnecting is the only way to refresh the 7-day Testing token.
+
+**v0.8 - the calendar as context.** With Google Calendar connected, a
+conversation about time is answered with the week's busy slots in the prompt:
+the first options stay calendar-free, a second call may add one more that uses
+the free time. Voice from v0.7 is unchanged.
+
+**v0.7 — voice.** The glasses microphone records, whisper.cpp on our backend
 turns the recording into text, and the text goes out through `SEND?` like a typed
 reply. The same recording can go out as a Telegram voice note (swipe ↑ on
 `HEARD`), and an incoming voice message opens as its transcript. Recognition is
@@ -19,34 +37,39 @@ What is real in this version:
   refreshes on start and when the WebView comes back to the foreground;
 - a recording made on the glasses is recognized by whisper.cpp (16 kHz PCM →
   WAV → `/stt`), `HEARD` shows the text, and a tap sends it through `SEND?`;
-- an incoming voice message is transcribed on open (Telegram download → ffmpeg →
-  whisper) and cached in SQLite by `chatId + messageId`;
+- an incoming voice message is transcribed in the background as soon as it appears
+  in the feed, three at a time (Telegram download → ffmpeg → whisper) and cached
+  in SQLite by `chatId + messageId`;
 - swipe ↑ on `HEARD` uploads the same recording as a voice note: PCM → ffmpeg →
   Ogg Opus 48 kHz mono ~24 kbps → `messages.sendMedia` with the voice attribute;
   the temp file is removed after the upload, and the note has its own stable
   `random_id` — the text one would be deduplicated by Telegram into the text
   message sent from the same pair;
-- the reply options screen now ends with three actions: `Say it (text)` (dictate,
-  recognize, send through `SEND?`), `Say it (voice message)` (record and send the
-  note as is, no recognition) and `Just read` (mark up to the message read and go
-  back to the chats). Six rows live in the native 4-row list and scroll;
+- the reply options screen opens at once: `Say it (text)` and `Say it (voice
+  message)` are available before the model answers, the options are appended as
+  they arrive (with a disabled `thinking…` row while the first wave is in
+  flight), and `Just read` stays at the bottom; five rows live in the native
+  4-row list and scroll;
 - phone sign-in (number + code + 2FA), disconnect and delete-all run against
   the backend; the session and the keys stay there, the WebView holds only a
   bearer token;
 - the backend speaks MTProto through `teleproto`: `GET /chats`,
   `GET /chats/:id/messages`, `POST /chats/:id/send`, `POST /chats/:id/read`,
   `POST /chats/:id/voice`, sessions in SQLite under `backend/data/`;
-- a reply picked on the glasses is sent for real: `SENT` carries Telegram's
-  message id and time, a retry reuses `random_id` so it cannot become a second
-  message, and a refusal is an honest `OFFLINE` with a retry, never a fake
-  receipt;
+- a reply picked on the glasses is sent for real: `SENT` shows the send time and
+  the chat, a retry reuses `random_id` so it cannot become a second message, and a
+  refusal is an honest `OFFLINE` with a retry, never a fake receipt;
 - read marks are server-side too: a reply or `SKIP?` marks up to that message in
   Telegram, a `QUICK REPLY` marks the whole chat, and opening a chat marks
   nothing; a failed mark comes back on the glasses instead of hiding an unread;
-- the LLM speaks an OpenAI-compatible API configured by `.env`: three reply
+- the LLM speaks an OpenAI-compatible API configured by `.env`: one or two reply
   options and a summary for the message being answered, in the language of that
   message, with the tone from T3, cached for 24 hours; a failure is an honest
-  `NO REPLIES`, never invented text;
+  empty list under the actions, never invented text;
+- with Google Calendar connected (OAuth through the backend), a conversation
+  about time gets a second, calendar-aware wave: the week's busy slots, rendered
+  in Moscow time, are added to the same prompt and may add one more option; a
+  Google failure is `busy: null` and no guess, never "free";
 - the full glasses UI from v0.1 (20 screens, gestures, native scrolling,
   microphone level) and its measured 27/40 px geometry;
 - one state for both surfaces: `Save` in `Chats` filters the glasses list, the
@@ -107,8 +130,10 @@ src/i18n/    en/ru dictionary on i18next + react-i18next
   WebView session is still on the host), the same payload is sent as
   `rebuildPageContainer`.
 - Line breaks and truncation use `@evenrealities/pretext` — the official pixel
-  measurement of the firmware font. There is no character counting: 50 wide
-  glyphs are 800 px, not 536.
+  measurement of the firmware font. Fitting text to a fixed-height body is by
+  pixels: 50 wide glyphs are 800 px, not 536. Character and byte budgets are used
+  only where the platform itself caps them: 1000 characters per text container,
+  63 UTF-8 bytes and 64 characters per list item.
 - UI strings live in the dictionary only, and the dictionary runs on i18next:
   React screens read it through `useT()` (`react-i18next`), the glasses page
   through `makeT(lang)` (`getFixedT`, so a redraw cannot pick a language the
@@ -136,7 +161,7 @@ instead of a button near the top, and selected chat rows have a gap between them
 | A1 sign-in | landing, number (masked), code + resend countdown, 2FA password, link waiting + 30 s countdown, link expired, busy/connecting, five errors |
 | T1 Chats | loading skeletons, empty, error + Retry, none selected, N selected, search, “select all unread” |
 | T2 Agent | honest empty state, no input and no date promises |
-| T3 Settings | quick reply (120 chars), tone, language, LLM (API key sent to the backend, model picker), status with words next to the dots, disconnect and delete-all sheets |
+| T3 Settings | quick reply (120 chars), tone, language, LLM (API key sent to the backend, model picker), Google Calendar (status, consent link as text with copy, disconnect), status with words next to the dots, disconnect and delete-all sheets |
 
 ## Backend API
 
@@ -164,8 +189,14 @@ implementation is `src/api/client.ts`.
 | `POST` | `/api/chats/:id/read` | `{ messageId }` marks one message (and older) read, `{}` marks the chat; both 204 and idempotent |
 | `PUT` | `/api/settings` | mirror `{ lang, quickReply, tone, selectedChats, llmModel }` for the LLM |
 | `POST` | `/api/llm/key` | `{ apiKey }` — the backend stores the key; the WebView never keeps it |
-| `POST` | `/api/llm/replies` | `{ chatId, messageId }` → `{ summary, replies }`; a failure is 502 `{ error: "llm" }`, one request in flight per chat and 20 a minute per session is 429 `{ error: "llm" }` |
+| `POST` | `/api/llm/replies` | `{ chatId, messageId }` → `{ summary, replies: [1..2], calendar: { from, to } \| null }`; a failure is 502 `{ error: "llm" }`, one request in flight per chat and 20 a minute per session is 429 `{ error: "llm" }` |
+| `POST` | `/api/llm/replies/calendar` | the second, calendar-aware wave: `{ chatId, messageId }` → `{ replies: [0..1] }`; no Google, no claim or a window outside the week is an empty list, never an error |
 | `GET` | `/api/llm/models` | `{ models: [{ id, label }], current }` for the T3 picker |
+| `GET` | `/api/google/start` | `302` to Google's consent page; the one-time `state` lasts 10 minutes and is bound to the session. The WebView (which sends `Accept: application/json`) gets `{ url }` instead: a browser tab cannot carry our bearer header |
+| `GET` | `/api/google/callback` | the browser lands here with the code; stores the refresh token AES-GCM-encrypted and answers an HTML «Готово» page. No bearer |
+| `GET` | `/api/google/status` | `{ connected, expiresAt, scopes, needsAuth? }`, never a token |
+| `GET` | `/api/google/freebusy?from&to` | `{ busy: [{ from, to }] \| null }` for the week; `null` means "Google did not answer" |
+| `DELETE` | `/api/google` | revoke at Google and drop the stored refresh token |
 
 The session token comes back as `token` and is kept in `localStorage` under
 `teleglass.token`; it goes to our backend only, never to Telegram. Errors are
@@ -185,6 +216,18 @@ LLM_MODEL=deepseek-flash
 LLM_MODELS=deepseek-flash,deepseek-v4-pro
 ```
 
+Google Calendar needs its own OAuth client, also in `app/.env`:
+
+```
+GOOGLE_CLIENT_ID=...
+GOOGLE_CLIENT_SECRET=...
+GOOGLE_REDIRECT_URI=http://localhost:8787/google/callback
+```
+
+The redirect URI must be the one registered in Google Cloud; the refresh token
+is stored encrypted and never returned. Any of the three missing turns the
+calendar block off — the glasses keep working without it.
+
 The base URL is `VITE_API_BASE` (default: same-origin `/api`). A remote backend
 needs two things: CORS headers for the WebView origin and its domain in
 `app.json` → `network` (the whitelist is an Even permission check, not a CORS
@@ -203,9 +246,11 @@ nothing leaves the phone, and the sign-in code is printed on screen.
   simulates the confirmation after 2 s for a screenshot;
 - QA flags (never rendered in the product): `?demo=chats-empty`,
   `?demo=chats-error`, `?demo=chats-loading`, `?demo=network`,
-  `?demo=status-error`, `?demo=link-connected`, `?demo=connected` (opens the
-  tabs without the fake sign-in, for screenshots and quick checks);
-- `?demo` (bare) forces demo mode even when a backend answers.
+  `?demo=status-error`, `?demo=send-error`, `?demo=link-connected`,
+  `?demo=connected` (opens the tabs without the fake sign-in, for screenshots and
+  quick checks); several combine as `?demo=a,b`;
+- `?demo=demo` forces demo mode even when a backend answers (the same switch is
+  `VITE_DEMO=1` at build time); a bare `?demo` does nothing.
 
 ## Speech to text (whisper.cpp)
 
@@ -277,12 +322,15 @@ after 2 s of silence, or at 45 s for dictation (120 s for a voice note).
   `swipe ↑` sends the same recording as a Telegram voice note. A long transcript
   scrolls with the firmware's own swipe, so there the swipe is a scroll and the
   footer says so.
-- `REPLIES` lists the three LLM options, then `Say it (text)`, `Say it (voice
-  message)` and `Just read`. The voice entry records and sends the note without
-  recognition; a recording under 0.8 s returns to the options. `Just read` marks
-  the message read (up to it, as `SKIP?` does) and goes back to the chats.
-- `NO REPLIES` keeps the voice reachable: `swipe ↓` starts a dictation without
-  asking the model, so a failed LLM or a missing key does not take voice away.
+- `REPLIES` opens with two actions — `Say it (text)` and `Say it (voice message)` —
+  before the model answers; the LLM options are appended as they arrive (a disabled
+  `thinking…` row sits where they will appear), and `Just read` is the last row. Six
+  rows at most live in the native 4-row list and scroll. The voice entry records and
+  sends the note without recognition and without the `HEARD` screen; a recording
+  under 0.8 s returns to the options. `Just read` marks the message read (up to it,
+  as `SKIP?` does) and goes back to the chats.
+- A failed LLM or a missing key no longer empties the screen: the actions above are
+  always there, so voice and text stay reachable.
 - Didn't catch it: `swipe ↑` still sends the recording as a voice note,
   `hold` records again, `tap` goes back to the replies.
 - The 2 s silence stop belongs to dictation only: a pause inside a voice message
@@ -291,19 +339,24 @@ after 2 s of silence, or at 45 s for dictation (120 s for a voice note).
   appears in the feed (three at a time), so CHAT already shows the words when the
   message is opened; the header marks the text as a transcript (`· ГС` / `· voice`).
   The second opening is read from the SQLite cache, not recognized again. The
-  reply options for a voice message are built from that transcript, never from
-  the word `Voice message`, and the LLM is never allowed to fetch or recognize
-  audio itself.
+  reply options for a voice message are built from that transcript when it
+  exists; when recognition failed, the message keeps the word `Voice message` and
+  the badge, and the model is told those words honestly instead of being fed an
+  invented transcript. The LLM never fetches or recognizes audio itself.
 - The recording goes out as Ogg Opus (mono 48 kHz, ~24 kbps, voice profile).
   The temporary file lives in the system temp directory and is removed after the
   upload.
 
 ## What's next
 
-- hardware checks: Cyrillic, line height, borders, the divider, the keyboard over
-  the sign-in form, WebView suspension during link login, the glasses microphone
-  level and the 2 s silence stop on real G2;
-- remove the demo levers and the `demo.*` keys before submission.
+- every screen is checked in the **Even Hub Simulator** (SDK 0.0.16); there are no
+  G2 glasses here, so nothing has been verified on the device: Cyrillic, line
+  height, borders, the divider, the keyboard over the sign-in form, WebView
+  suspension during link login, the glasses microphone level and the 2 s silence
+  stop are all simulator-only;
+- the demo levers stay as a labelled fallback: the settings screen says `Demo` and
+  the code screen prints the demo code, so a dead backend never looks like a real
+  account.
 
 The spec and the screen map live in the team repository's `specs/` folder
 (`ux-flow.md` for the glasses, `ux-webview.md` for the phone).

@@ -21,9 +21,19 @@ import { loadSettings, saveSettings, type Settings } from './store/settings'
  * `?dev=1` swaps the phone surface for the glasses debug panel used during
  * development and by the simulator scripts.
  */
+/**
+ * The quick reply the product actually uses: an empty field in the settings
+ * screen means "keep the default one". It must be the same value on the glasses
+ * and in `PUT /settings`, otherwise an empty field rejects the whole payload
+ * (the backend refuses an empty string) and tone, language and model stop
+ * reaching the server while the screen still says "Saved".
+ */
+const effectiveQuickReply = (s: Settings): string =>
+  s.quickReply.trim().length > 0 ? s.quickReply : MOCK_QUICK_REPLY
+
 const toGlasses = (s: Settings, llmConfigured: boolean) => ({
   lang: s.lang,
-  quickReply: s.quickReply.trim().length > 0 ? s.quickReply : MOCK_QUICK_REPLY,
+  quickReply: effectiveQuickReply(s),
   telegramConnected: s.telegram,
   selectedChats: s.selectedChats,
   llmConfigured,
@@ -169,7 +179,19 @@ export default function App() {
     page.onReplies((chatId, messageId) => {
       void api
         .replies(chatId, messageId)
-        .then((result) => page.applyReplies(chatId, messageId, result))
+        .then((result) => {
+          page.applyReplies(chatId, messageId, result)
+          // The screen is already usable; the calendar wave may arrive later
+          // or not at all. Its failure is invisible by design.
+          if (result.calendar !== null) {
+            void api
+              .calendarReplies(chatId, messageId)
+              .then((extra) => page.applyCalendarReplies(chatId, messageId, extra.replies))
+              .catch((err: unknown) => {
+                console.warn('[teleglass] calendar options were not generated:', err)
+              })
+          }
+        })
         .catch((err: unknown) => {
           console.warn('[teleglass] replies were not generated:', err)
           page.applyReplies(chatId, messageId, null)
@@ -215,6 +237,32 @@ export default function App() {
     })
     return () => page.onSend(null)
   }, [page, reloadFeed])
+
+  useEffect(() => {
+    if (!page) return
+    page.onCreateEvent((input) => {
+      void api
+        .createEvent(input)
+        .then(() =>
+          page.applyEventResult({
+            chatId: input.chatId,
+            messageId: input.messageId,
+            ok: true,
+          }),
+        )
+        .catch((err: unknown) => {
+          // The title and the attendee-free window are not diagnostics: log the
+          // error only, like the reply path.
+          console.warn('[teleglass] the meeting was not created:', err)
+          page.applyEventResult({
+            chatId: input.chatId,
+            messageId: input.messageId,
+            ok: false,
+          })
+        })
+    })
+    return () => page.onCreateEvent(null)
+  }, [page])
 
   /**
    * A recording stopped: the WebView recognizes it on our backend (whisper), and
@@ -374,7 +422,7 @@ export default function App() {
       void api
         .putSettings({
           lang: settings.lang,
-          quickReply: settings.quickReply,
+          quickReply: effectiveQuickReply(settings),
           tone: settings.tone,
           selectedChats: settings.selectedChats,
           llmModel: settings.llmModel,

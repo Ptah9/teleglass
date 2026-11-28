@@ -6,8 +6,8 @@ import { ContractError } from '../dist/contract.js'
 import { decrypt, encrypt } from '../dist/crypto.js'
 import { Db } from '../dist/db.js'
 import { langOf, scriptOf } from '../dist/llm/lang.js'
-import { contextWindow } from '../dist/llm/prompt.js'
-import { LlmService, parseAnswer } from '../dist/llm/service.js'
+import { calendarUserMessage, contextWindow } from '../dist/llm/prompt.js'
+import { LlmService, parseAnswer, parseCalendarAnswer } from '../dist/llm/service.js'
 import { createOpenAiClient, LlmError } from '../dist/llm/provider.js'
 import { Logger } from '../dist/log.js'
 import { hashToken } from '../dist/tokens.js'
@@ -82,6 +82,7 @@ function setup(options = {}) {
     db,
     log,
     auth,
+    google: options.google,
     client: options.client,
   })
   return {
@@ -107,7 +108,7 @@ function clientOf(answers) {
       calls.push({ messages, opts })
       const next = answers[Math.min(calls.length - 1, answers.length - 1)]
       if (next instanceof Error) throw next
-      return next
+      return { content: next, cacheHitTokens: 0 }
     },
   }
 }
@@ -153,7 +154,7 @@ async function jsonProvider(answers) {
 
 const answer = JSON.stringify({
   summary: 'Кратко о встрече.',
-  replies: ['Да, давай в 18:00.', 'Не смогу сегодня.', 'Давай завтра?'],
+  replies: ['Да, давай в 18:00.', 'Не смогу сегодня.'],
 })
 
 function message(id, text, out = false, media, voice) {
@@ -254,7 +255,6 @@ test('the answer is cleaned: numbering and quotes removed, lengths cut at words'
       replies: [
         '1. "Первый вариант"',
         `2) ${'вариант '.repeat(30)}`,
-        '3. Третий',
       ],
     }),
     true,
@@ -272,13 +272,13 @@ test('the answer is cleaned: numbering and quotes removed, lengths cut at words'
   assert.equal(short.summary, '')
 })
 
-test('a short message without a summary still gives its three replies', () => {
+test('a short message without a summary still gives its one or two replies', () => {
   const parsed = parseAnswer(
-    JSON.stringify({ replies: ['Да, давай.', 'Сейчас гляну.', 'Напишу позже.'] }),
+    JSON.stringify({ replies: ['Да, давай.', 'Сейчас гляну.'] }),
     false,
   )
   assert.equal(parsed.summary, '')
-  assert.equal(parsed.replies.length, 3)
+  assert.equal(parsed.replies.length, 2)
 })
 
 test('the transcript shrinks to unread + 5 when that is smaller', async () => {
@@ -287,7 +287,7 @@ test('the transcript shrinks to unread + 5 when that is smaller', async () => {
   const s = setup({ messages, unread: 1, client })
   try {
     const result = await s.service.replies(TOKEN, 'user:1', '10')
-    assert.equal(result.replies.length, 3)
+    assert.equal(result.replies.length, 2)
     const user = client.calls[0].messages[1].content
     const lines = user.split('\n').filter((line) => line.startsWith('Входящее:'))
     assert.equal(lines.length, 6)
@@ -354,7 +354,7 @@ test('an empty content is an error, and one good retry saves the request', async
   const s = setup({ messages: [message(1, 'Привет!')], client })
   try {
     const result = await s.service.replies(TOKEN, 'user:1', '1')
-    assert.equal(result.replies.length, 3)
+    assert.equal(result.replies.length, 2)
     assert.equal(client.calls.length, 2)
   } finally {
     s.close()
@@ -368,7 +368,7 @@ test('the same message is served from the cache, the tone makes another key', as
     await s.service.replies(TOKEN, 'user:1', '1')
     await s.service.replies(TOKEN, 'user:1', '1')
     assert.equal(client.calls.length, 1)
-    const hits = s.lines.filter((line) => line.includes('llm.request') && line.includes('"cache":true'))
+    const hits = s.lines.filter((line) => line.includes('llm.ok') && line.includes('"cache":true'))
     assert.equal(hits.length, 1)
 
     s.db.putSettings(
@@ -409,7 +409,7 @@ test('a provider refusal marks the status error until a real success', async () 
     async complete() {
       calls += 1
       if (calls === 1) throw new LlmError('timeout')
-      return answer
+      return { content: answer, cacheHitTokens: 0 }
     },
   }
   const s = setup({
@@ -424,7 +424,7 @@ test('a provider refusal marks the status error until a real success', async () 
     // A later success clears the failure; without this the name of the test
     // promises more than it checks.
     const result = await s.service.replies(TOKEN, 'user:1', '2')
-    assert.equal(result.replies.length, 3)
+    assert.equal(result.replies.length, 2)
     assert.equal(s.service.status(), 'ok')
   } finally {
     s.close()
@@ -457,7 +457,7 @@ test('a T3 key works without an env key, and an unreadable blob turns it off', a
     s.db.putLlmKey(encrypt('key-from-t3', s.cfg.encKey, 'llm'), 2)
     assert.equal(s.service.status(), 'ok')
     const result = await s.service.replies(TOKEN, 'user:1', '1')
-    assert.equal(result.replies.length, 3)
+    assert.equal(result.replies.length, 2)
 
     // A blob encrypted under a different master key is not usable; with no env
     // key the LLM must go back to `off` rather than send a broken key.
@@ -532,7 +532,7 @@ test('a null content is an empty answer and gets the same single retry', async (
   try {
     const result = await s.service.replies(TOKEN, 'user:1', '1')
     assert.equal(provider.calls.length, 2)
-    assert.equal(result.replies.length, 3)
+    assert.equal(result.replies.length, 2)
   } finally {
     provider.close()
     s.close()
@@ -623,7 +623,7 @@ test('one request per chat: a second while the first is in flight is 429', async
     async complete() {
       inside()
       await gate
-      return answer
+      return { content: answer, cacheHitTokens: 0 }
     },
   }
   const s = setup({ messages: [message(1, 'Привет')], client })
@@ -636,8 +636,324 @@ test('one request per chat: a second while the first is in flight is 429', async
     )
     open()
     const result = await first
-    assert.equal(result.replies.length, 3)
+    assert.equal(result.replies.length, 2)
   } finally {
     s.close()
   }
+})
+
+// ---------------------------------------------------------------------------
+// v0.8: the calendar wave. The first answer is replayed byte for byte, and a
+// failed second call never costs the options that are already on screen.
+// ---------------------------------------------------------------------------
+
+/** An hour-long slot inside the week the busy cache covers. */
+function slot(hoursFromNow = 6) {
+  const from = Date.now() + hoursFromNow * 3600_000
+  return { from: new Date(from).toISOString(), to: new Date(from + 3600_000).toISOString() }
+}
+
+function calendarAnswer(window, replies = ['Да, давай.']) {
+  return JSON.stringify({ summary: '', replies, calendar: window })
+}
+
+function busyOf(window) {
+  return {
+    intervals: [{ from: Date.parse(window.from), to: Date.parse(window.to) }],
+    almostFull: false,
+  }
+}
+
+test('the calendar wave replays the same prompt, the first answer and the busy slot', async () => {
+  const window = slot()
+  const first = calendarAnswer(window, ['Да, давай.', 'Не смогу.'])
+  const extra = JSON.stringify({ replies: ['Тогда давай в 19:00.'] })
+  let calls = 0
+  const client = {
+    calls: [],
+    async complete(messages, opts) {
+      this.calls.push({ messages, opts })
+      calls += 1
+      return calls === 1
+        ? { content: first, cacheHitTokens: 0 }
+        : { content: extra, cacheHitTokens: 640 }
+    },
+  }
+  const s = setup({
+    messages: [message(1, 'Встретимся завтра?')],
+    client,
+    google: { connected: () => true, busyWeek: async () => busyOf(window), eventsWithin: async () => [] },
+  })
+  try {
+    const wave = await s.service.replies(TOKEN, 'user:1', '1')
+    assert.equal(wave.replies.length, 2)
+    assert.deepEqual(wave.calendar, window)
+
+    const second = await s.service.calendarReplies(TOKEN, 'user:1', '1')
+    assert.deepEqual(second.replies, ['Тогда давай в 19:00.'])
+    assert.equal(client.calls.length, 2)
+
+    const base = client.calls[0].messages
+    const replay = client.calls[1].messages
+    assert.equal(replay.length, base.length + 2)
+    assert.deepEqual(replay.slice(0, base.length), base)
+    assert.equal(replay[base.length].role, 'assistant')
+    assert.equal(replay[base.length].content, first)
+    assert.match(replay.at(-1).content, /^Занято: .+; остальное свободно\./)
+    assert.match(replay.at(-1).content, /Дай ещё один вариант/)
+    assert.equal(client.calls[1].opts.timeoutMs, 6000)
+    // The first prompt knows the moment but not the busy week: options that do
+    // not depend on the calendar must arrive without waiting for Google.
+    assert.match(base[0].content, /Сейчас .* MSK\./)
+    assert.doesNotMatch(base[0].content, /Занято: /)
+
+    const ok = s.lines.filter((line) => line.includes('llm.ok') && line.includes('"calendar":true'))
+    assert.equal(ok.length, 1)
+    assert.match(ok[0], /"cacheHit":640/)
+  } finally {
+    s.close()
+  }
+})
+
+test('the calendar rules and the current moment are always in the prompt, the week never is', async () => {
+  const client = clientOf([answer])
+  const s = setup({
+    messages: [message(1, 'Привет! Как дела?')],
+    client,
+    google: {
+      connected: () => true,
+      busyWeek: async () => ({ intervals: [], almostFull: false }),
+      eventsWithin: async () => [],
+    },
+  })
+  try {
+    await s.service.replies(TOKEN, 'user:1', '1')
+    const system = client.calls[0].messages[0].content
+    // Without Google the third rule is the only thing between the model and
+    // invented free time, so it cannot live inside the data block.
+    assert.match(system, /Упоминай занятость, только если в переписке спрашивают/)
+    assert.match(system, /Если названной даты нет в данных/)
+    assert.match(system, /Если данных о занятости нет вовсе — не выдумывай свободное время\./)
+    // v0.8.2: a title may explain the reason, but the rule against retelling
+    // someone else's meeting sits in the same block as the rest.
+    assert.match(system, /Если в данных календаря есть название события/)
+    assert.match(system, /не пересказывай чужие встречи без нужды/)
+    // The moment is needed to resolve «завтра»; the busy week is not needed
+    // until the model has asked for a window.
+    assert.match(system, /Сейчас [а-я]{2} \d{2}\.\d{2}\.\d{4} \d{2}:\d{2} MSK\./)
+    assert.doesNotMatch(system, /Занято/)
+  } finally {
+    s.close()
+  }
+})
+
+test('an option that repeats the first wave is not added twice', async () => {
+  const window = slot()
+  const client = clientOf([
+    calendarAnswer(window, ['Да, давай.', 'Не смогу.']),
+    JSON.stringify({ replies: ['  да, ДАВАЙ! '] }),
+  ])
+  const s = setup({
+    messages: [message(1, 'Встретимся завтра?')],
+    client,
+    google: { connected: () => true, busyWeek: async () => busyOf(window), eventsWithin: async () => [] },
+  })
+  try {
+    await s.service.replies(TOKEN, 'user:1', '1')
+    assert.deepEqual(await s.service.calendarReplies(TOKEN, 'user:1', '1'), { replies: [] })
+  } finally {
+    s.close()
+  }
+})
+
+test('a failed second call keeps the first options and is not an error', async () => {
+  const window = slot()
+  const client = {
+    calls: [],
+    async complete(messages, opts) {
+      this.calls.push({ messages, opts })
+      if (this.calls.length === 1) {
+        return { content: calendarAnswer(window), cacheHitTokens: 0 }
+      }
+      throw new LlmError('timeout')
+    },
+  }
+  const s = setup({
+    messages: [message(1, 'Встретимся завтра?')],
+    client,
+    google: { connected: () => true, busyWeek: async () => busyOf(window), eventsWithin: async () => [] },
+  })
+  try {
+    const wave = await s.service.replies(TOKEN, 'user:1', '1')
+    assert.equal(wave.replies.length, 1)
+    assert.deepEqual(await s.service.calendarReplies(TOKEN, 'user:1', '1'), { replies: [] })
+    const failed = s.lines.filter(
+      (line) => line.includes('llm.failed') && line.includes('"phase":"calendar"'),
+    )
+    assert.equal(failed.length, 1)
+    assert.match(failed[0], /"reason":"timeout"/)
+  } finally {
+    s.close()
+  }
+})
+
+test('no calendar claim, no Google or a window outside the week: no second call', async () => {
+  const window = slot()
+  const cases = [
+    { first: JSON.stringify({ summary: '', replies: ['Да.'], calendar: null }), google: true },
+    { first: calendarAnswer(window), google: false },
+    {
+      first: calendarAnswer({
+        from: new Date(Date.now() + 30 * 24 * 3600_000).toISOString(),
+        to: new Date(Date.now() + 30 * 24 * 3600_000 + 3600_000).toISOString(),
+      }),
+      google: true,
+    },
+  ]
+  for (const item of cases) {
+    const client = clientOf([item.first, JSON.stringify({ replies: ['Лишний.'] })])
+    const s = setup({
+      messages: [message(1, 'Встретимся завтра?')],
+      client,
+      google: item.google
+        ? {
+            connected: () => true,
+            busyWeek: async () => busyOf(window),
+            eventsWithin: async () => [],
+          }
+        : { connected: () => false, busyWeek: async () => busyOf(window), eventsWithin: async () => [] },
+    })
+    try {
+      await s.service.replies(TOKEN, 'user:1', '1')
+      assert.deepEqual(await s.service.calendarReplies(TOKEN, 'user:1', '1'), { replies: [] })
+      assert.equal(client.calls.length, 1)
+    } finally {
+      s.close()
+    }
+  }
+})
+
+test('the second answer is strictly zero or one option', () => {
+  assert.deepEqual(parseCalendarAnswer('{"replies": []}'), [])
+  assert.deepEqual(parseCalendarAnswer('{"replies": [" 1. Привет "] }'), ['Привет'])
+  assert.equal(parseCalendarAnswer('{"replies": ["a", "b"]}'), null)
+  assert.equal(parseCalendarAnswer('not json'), null)
+})
+
+// ---------------------------------------------------------------------------
+// v0.8.2: the second call may name the event in the window. Best effort on
+// every step: no titles is not an error, and the busy/free line is still there.
+// ---------------------------------------------------------------------------
+
+test('the second call names what fills the window, the first one never sees it', async () => {
+  const window = slot()
+  const from = Date.parse(window.from)
+  const client = clientOf([
+    calendarAnswer(window, ['Да, давай.']),
+    JSON.stringify({ replies: ['Не смогу, у меня пара.'] }),
+  ])
+  const s = setup({
+    messages: [message(1, 'Встретимся завтра?')],
+    client,
+    google: {
+      connected: () => true,
+      busyWeek: async () => busyOf(window),
+      eventsWithin: async () => [
+        { from, to: from + 85 * 60_000, title: 'Физика', calendar: 'МГТУ' },
+      ],
+    },
+  })
+  try {
+    await s.service.replies(TOKEN, 'user:1', '1')
+    assert.deepEqual(await s.service.calendarReplies(TOKEN, 'user:1', '1'), {
+      replies: ['Не смогу, у меня пара.'],
+    })
+    const turn = client.calls[1].messages.at(-1).content
+    assert.match(
+      turn,
+      /^В это время: \d{2}:\d{2}–\d{2}:\d{2} «Физика» \(МГТУ\)\. Остальное свободно\./,
+    )
+    // The titles stay out of the first prompt: it is built before the model
+    // has even named a window.
+    for (const message of client.calls[0].messages) {
+      assert.ok(!message.content.includes('Физика'))
+    }
+    // And out of the log.
+    for (const line of s.lines) assert.ok(!line.includes('Физика'), line)
+  } finally {
+    s.close()
+  }
+})
+
+test('no titles from Google: the second call is exactly the old busy line', async () => {
+  const window = slot()
+  const client = clientOf([
+    calendarAnswer(window, ['Да, давай.']),
+    JSON.stringify({ replies: ['Тогда в 19:00.'] }),
+  ])
+  const s = setup({
+    messages: [message(1, 'Встретимся завтра?')],
+    client,
+    google: {
+      connected: () => true,
+      busyWeek: async () => busyOf(window),
+      eventsWithin: async () => null,
+    },
+  })
+  try {
+    await s.service.replies(TOKEN, 'user:1', '1')
+    await s.service.calendarReplies(TOKEN, 'user:1', '1')
+    const turn = client.calls[1].messages.at(-1).content
+    assert.match(turn, /^Занято: /)
+    assert.doesNotMatch(turn, /В это время/)
+    assert.doesNotMatch(turn, /«/)
+  } finally {
+    s.close()
+  }
+})
+
+test('the events block stays within 400 characters', () => {
+  const from = Date.parse('2026-12-01T12:00:00+03:00')
+  const events = Array.from({ length: 8 }, (_, i) => ({
+    from: from + i * 600_000,
+    to: from + (i + 1) * 600_000,
+    title: 'Очень длинное название встречи, обрезанное',
+    calendar: 'МГТУ',
+  }))
+  const text = calendarUserMessage(
+    { intervals: [], almostFull: false },
+    events,
+    from,
+    from + 4 * 3600_000,
+  )
+  const head = text.slice(0, text.indexOf(' Дай ещё один вариант'))
+  const block = head.replace(/^В это время: /, '').replace(/\. Остальное свободно\.$/, '')
+  assert.ok(block.length <= 400, `block is ${block.length} characters`)
+  // The overflow is dropped from the end, not cut mid-title.
+  assert.ok((block.match(/«/g) ?? []).length < events.length)
+  for (const match of block.matchAll(/«([^»]*)»/g)) {
+    assert.equal(match[1], 'Очень длинное название встречи, обрезанное')
+  }
+})
+
+test('a private event is its time only, and an address never prints', () => {
+  const from = Date.parse('2026-12-01T12:00:00+03:00')
+  const text = calendarUserMessage(
+    { intervals: [], almostFull: false },
+    [
+      { from, to: from + 3600_000, title: '', calendar: '' },
+      {
+        from: from + 3600_000,
+        to: from + 7200_000,
+        title: 'Созвон',
+        calendar: 'team@group.calendar.google.com',
+      },
+    ],
+    from,
+    from + 3 * 3600_000,
+  )
+  const head = text.slice(0, text.indexOf(' Дай ещё один вариант'))
+  assert.match(head, /^В это время: \d{2}:\d{2}–\d{2}:\d{2}; /)
+  assert.equal((head.match(/«/g) ?? []).length, 1)
+  assert.ok(!head.includes('team@'))
 })

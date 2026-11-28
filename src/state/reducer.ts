@@ -214,6 +214,8 @@ export function reduce(s: AppState, e: AppEvent): AppState {
       return onFeed(s, e.status, e.chats, e.merge === true)
     case 'llmReplies':
       return onLlmReplies(s, e)
+    case 'llmCalendarReplies':
+      return onLlmCalendarReplies(s, e)
     case 'sendResult':
       return onSendResult(s, e)
     case 'voiceEmpty':
@@ -222,6 +224,8 @@ export function reduce(s: AppState, e: AppEvent): AppState {
       return unmarkChat(s, e.chatId, e.messageId)
     case 'heardResult':
       return onHeardResult(s, e)
+    case 'eventResult':
+      return onEventResultEvent(s, e)
     case 'incomingTranscript':
       return onIncomingTranscript(s, e)
     case 'tick':
@@ -242,14 +246,6 @@ function onGesture(s: AppState, g: Gesture): AppState {
       return onFulltext(s, g)
     case 'replies':
       return onReplies(s, g)
-    case 'repliesLoading':
-      // Waiting for the LLM: only "back" works, a second request is the retry
-      // on NO REPLIES, not a tap on a skeleton.
-      return g === 'doubleClick'
-        ? { ...s, screen: { kind: 'chat', chatId: s.screen.chatId, msgIndex: s.screen.msgIndex } }
-        : s
-    case 'repliesEmpty':
-      return onRepliesEmpty(s, g)
     case 'confirm':
       return onConfirm(s, g)
     case 'quickConfirm':
@@ -267,6 +263,13 @@ function onGesture(s: AppState, g: Gesture): AppState {
       return onListening(s, g)
     case 'heard':
       return onHeard(s, g)
+    case 'eventConfirm':
+      return onEventConfirm(s, g)
+    case 'eventSending':
+      // Waiting for Google, no gestures, like SENDING.
+      return s
+    case 'eventResult':
+      return onEventResultScreen(s, g)
   }
 }
 
@@ -362,6 +365,7 @@ function withLlmData(old: MockChat[], fresh: MockChat[]): MockChat[] {
         message.summary !== undefined ||
         message.replies.length > 0 ||
         message.repliesReady ||
+        message.calendar !== undefined ||
         message.transcript === 'done'
       ) {
         byId.set(message.id, message)
@@ -384,6 +388,8 @@ function withLlmData(old: MockChat[], fresh: MockChat[]): MockChat[] {
         ...(known.summary === undefined ? {} : { summary: known.summary }),
         replies: known.replies,
         ...(known.repliesReady ? { repliesReady: true } : {}),
+        ...(known.repliesPending ? { repliesPending: true } : {}),
+        ...(known.calendar === undefined ? {} : { calendar: known.calendar }),
       }
     }),
   }))
@@ -406,6 +412,8 @@ function remapScreen(s: AppState, next: MockChat[]): Screen | null {
   // SENDING/OFFLINE must not drop the screen (and with it the receipt or the
   // retry), and a quick reply must not keep the row at `sending…` forever.
   if (screen.kind === 'sending' || screen.kind === 'offline') return screen
+  // The meeting attempt carries its own window and title the same way.
+  if (screen.kind === 'eventSending' || screen.kind === 'eventResult') return screen
   const chat = next.find((item) => item.id === screen.chatId)
   if (!chat) return null
 
@@ -619,26 +627,24 @@ function toReplies(s: AppState, chatId: string, msgIndex: number): AppState {
   if (!chat) return s
   const msg = unreadMsgs(chat, s.read)[msgIndex]
   if (!msg) return s
-  if (msg.replies.length > 0) {
-    return { ...s, screen: { kind: 'replies', chatId, msgIndex, sel: 0 } }
-  }
-  // An empty list without a finished request means "the LLM has not answered
-  // yet", not "there are no options"; the two states are different screens.
-  if (msg.repliesReady) return { ...s, screen: { kind: 'repliesEmpty', chatId, msgIndex } }
-  return beginReplies(s, chatId, msgIndex)
-}
-
-/**
- * Enter REPLIES asking the WebView for options. No handler, no remote id, no
- * LLM key or a demo message — the honest empty screen, not a spinner forever.
- */
-function beginReplies(s: AppState, chatId: string, msgIndex: number): AppState {
-  const chat = chatById(s, chatId)
-  const msg = chat ? unreadMsgs(chat, s.read)[msgIndex] : undefined
-  if (!msg || !msg.remoteId || !s.llmConfigured) {
-    return { ...s, screen: { kind: 'repliesEmpty', chatId, msgIndex } }
-  }
-  return { ...s, screen: { kind: 'repliesLoading', chatId, msgIndex } }
+  // v0.8: the screen opens at once. The two actions work without the model;
+  // the variants (and the "thinking" row) follow when the first wave lands.
+  const pending =
+    msg.replies.length === 0 && !msg.repliesReady && s.llmConfigured && Boolean(msg.remoteId)
+  const chats =
+    pending && !msg.repliesPending
+      ? s.chats.map((item) =>
+          item.id !== chatId
+            ? item
+            : {
+                ...item,
+                messages: item.messages.map((message) =>
+                  message.id === msg.id ? { ...message, repliesPending: true } : message,
+                ),
+              },
+        )
+      : s.chats
+  return { ...s, chats, screen: { kind: 'replies', chatId, msgIndex, sel: 0 } }
 }
 
 /**
@@ -667,34 +673,76 @@ function listeningAt(
 }
 
 /**
- * What one row of REPLIES does. After the LLM options come exactly three rows,
- * in this order: dictate a text reply, record a voice note, mark the message
- * read. One source for the view builder, the reducer and the page's read mark.
+ * What one row of REPLIES does. v0.8 order: dictate a text reply, record a voice
+ * note, the options as they arrive (with a disabled "thinking" row while the
+ * first wave is on its way), the meeting (only when the first answer named a
+ * usable window), then "just read" at the bottom. One source for the view
+ * builder, the reducer and the page's read mark.
  */
 export type ReplyAction =
   | { kind: 'option'; reply: string }
   | { kind: 'sayText' }
   | { kind: 'sayVoice' }
+  | { kind: 'thinking' }
+  | { kind: 'createEvent' }
   | { kind: 'read' }
 
-export function replyItemCount(message: MockMessage): number {
-  return message.replies.length + 3
+/** Longer than this is not a meeting the assistant can schedule from a reply. */
+export const EVENT_MAX_MS = 4 * 60 * 60_000
+
+/**
+ * The window a meeting may be created for: it came from the first LLM answer,
+ * it is still in the future and it is at most four hours long. Anything else
+ * keeps the screen exactly as it was — no row, no guessing.
+ */
+export function eventWindowOf(
+  message: MockMessage,
+  now = Date.now(),
+): { from: string; to: string } | null {
+  const window = message.calendar
+  if (!window) return null
+  const from = Date.parse(window.from)
+  const to = Date.parse(window.to)
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return null
+  if (from <= now || to <= from) return null
+  if (to - from > EVENT_MAX_MS) return null
+  return window
 }
 
-export function replyActionOf(message: MockMessage, index: number): ReplyAction | null {
-  if (index >= 0 && index < message.replies.length) {
-    return { kind: 'option', reply: message.replies[index] }
+export function replyItemCount(message: MockMessage, now = Date.now()): number {
+  return (
+    2 +
+    message.replies.length +
+    (message.repliesPending ? 1 : 0) +
+    (eventWindowOf(message, now) ? 1 : 0) +
+    1
+  )
+}
+
+export function replyActionOf(
+  message: MockMessage,
+  index: number,
+  now = Date.now(),
+): ReplyAction | null {
+  if (index === 0) return { kind: 'sayText' }
+  if (index === 1) return { kind: 'sayVoice' }
+  let rest = index - 2
+  // Same order as the view: the options take the rows right after the actions,
+  // the "thinking" row is where the first option will appear.
+  if (rest >= 0 && rest < message.replies.length) {
+    return { kind: 'option', reply: message.replies[rest] as string }
   }
-  switch (index - message.replies.length) {
-    case 0:
-      return { kind: 'sayText' }
-    case 1:
-      return { kind: 'sayVoice' }
-    case 2:
-      return { kind: 'read' }
-    default:
-      return null
+  rest -= message.replies.length
+  if (message.repliesPending) {
+    if (rest === 0) return { kind: 'thinking' }
+    rest -= 1
   }
+  if (eventWindowOf(message, now)) {
+    if (rest === 0) return { kind: 'createEvent' }
+    rest -= 1
+  }
+  if (rest === 0) return { kind: 'read' }
+  return null
 }
 
 function onReplies(s: AppState, g: Gesture): AppState {
@@ -738,42 +786,78 @@ function onReplies(s: AppState, g: Gesture): AppState {
   }
 }
 
-function onRepliesEmpty(s: AppState, g: Gesture): AppState {
+/** The meeting confirmation: a tap creates, a double tap goes back untouched. */
+function onEventConfirm(s: AppState, g: Gesture): AppState {
   const scr = s.screen
-  if (scr.kind !== 'repliesEmpty') return s
-  switch (g) {
-    case 'click':
-      // "tap - retry": the second attempt is an explicit gesture, not a loop.
-      return beginReplies(s, scr.chatId, scr.msgIndex)
-    case 'longPress':
-      // On "LLM not configured" the footer offers only say it, so a hidden
-      // long-press must not open SKIP? for a message the user cannot answer.
-      if (!s.llmConfigured) return s
-      return {
-        ...s,
-        screen: {
-          kind: 'skipConfirm',
-          chatId: scr.chatId,
-          msgIndex: scr.msgIndex,
-          from: 'chat',
-        },
-      }
-    case 'swipeDown':
-      // "say it": voice must not depend on the model. A failed answer still
-      // lets the user dictate; HEARD then offers the note by swipe ↑.
-      return listeningAt(s, scr.chatId, scr.msgIndex, 'text')
-    case 'doubleClick':
-    case 'swipeUp':
-      // Back to the message we came from, not to the first one in the queue.
-      return { ...s, screen: { kind: 'chat', chatId: scr.chatId, msgIndex: scr.msgIndex } }
-    default:
-      return s
+  if (scr.kind !== 'eventConfirm') return s
+  if (g === 'click') {
+    return {
+      ...s,
+      screen: {
+        kind: 'eventSending',
+        chatId: scr.chatId,
+        msgIndex: scr.msgIndex,
+        messageId: scr.messageId,
+        from: scr.from,
+        to: scr.to,
+      },
+    }
   }
+  if (g === 'doubleClick') return backToReplies(s, scr.chatId, scr.msgIndex)
+  return s
+}
+
+/** NOT CREATED: a tap retries the same window, a double tap goes back. */
+function onEventResultScreen(s: AppState, g: Gesture): AppState {
+  const scr = s.screen
+  if (scr.kind !== 'eventResult') return s
+  if (scr.ok) return g === 'click' || g === 'doubleClick' ? chatsScreen(s) : s
+  if (g === 'click') {
+    return {
+      ...s,
+      screen: {
+        kind: 'eventSending',
+        chatId: scr.chatId,
+        msgIndex: scr.msgIndex,
+        messageId: scr.messageId,
+        from: scr.from,
+        to: scr.to,
+      },
+    }
+  }
+  if (g === 'doubleClick') return backToReplies(s, scr.chatId, scr.msgIndex)
+  return s
 }
 
 /**
- * The WebView brings the LLM answer. The data lands on the message either way;
- * the screen follows only if it is still waiting for this very message.
+ * REPLIES with the meeting row under the highlight: the row is second to last,
+ * and a window that went out of range while the screen was open must not leave
+ * the highlight past the end.
+ */
+function backToReplies(s: AppState, chatId: string, msgIndex: number): AppState {
+  const chat = chatById(s, chatId)
+  const msg = chat ? unreadMsgs(chat, s.read)[msgIndex] : undefined
+  if (!msg) return chatsScreen(s)
+  const count = replyItemCount(msg)
+  return { ...s, screen: { kind: 'replies', chatId, msgIndex, sel: Math.max(0, count - 2) } }
+}
+
+function onEventResultEvent(
+  s: AppState,
+  e: Extract<AppEvent, { type: 'eventResult' }>,
+): AppState {
+  const scr = s.screen
+  // A late answer for an older attempt must not land on a newer screen.
+  if (scr.kind !== 'eventSending' || scr.chatId !== e.chatId || scr.messageId !== e.messageId) {
+    return s
+  }
+  return { ...s, screen: { ...scr, kind: 'eventResult', ok: e.ok } }
+}
+
+/**
+ * The WebView brings the first wave. The data lands on the message either way;
+ * the screen is already open, so it only loses the "thinking" row and clamps
+ * the highlight to the new row count.
  */
 function onLlmReplies(
   s: AppState,
@@ -796,6 +880,10 @@ function onLlmReplies(
           ...message,
           replies: e.ok ? e.replies : [],
           repliesReady: true,
+          repliesPending: false,
+          // The window is what the meeting is built from; a failed wave clears
+          // whatever an older answer left, so no stale row survives.
+          calendar: e.ok ? (e.calendar ?? undefined) : undefined,
           ...(summary === undefined ? {} : { summary }),
         }
       }),
@@ -805,18 +893,48 @@ function onLlmReplies(
 
   const next: AppState = { ...s, chats }
   const scr = s.screen
-  if (scr.kind !== 'repliesLoading' || scr.chatId !== e.chatId) return next
-
+  if (scr.kind !== 'replies' || scr.chatId !== e.chatId) return next
   const chat = chats.find((item) => item.id === e.chatId)
   const msgs = chat ? unreadMsgs(chat, s.read) : []
+  const msg = msgs[scr.msgIndex]
   // The user may have swiped to another message while the request was running.
-  if (msgs[scr.msgIndex]?.id !== key) return next
-  return {
-    ...next,
-    screen: e.ok
-      ? { kind: 'replies', chatId: e.chatId, msgIndex: scr.msgIndex, sel: 0 }
-      : { kind: 'repliesEmpty', chatId: e.chatId, msgIndex: scr.msgIndex },
-  }
+  if (!msg || msg.id !== key) return next
+  const n = replyItemCount(msg)
+  return { ...next, screen: { ...scr, sel: Math.min(scr.sel, n - 1) } }
+}
+
+/** The calendar-aware wave appends one option before "just read". */
+function onLlmCalendarReplies(
+  s: AppState,
+  e: Extract<AppEvent, { type: 'llmCalendarReplies' }>,
+): AppState {
+  const key = `${e.chatId}#${e.messageId}`
+  let touched = false
+  const chats = s.chats.map((chat) => {
+    if (chat.id !== e.chatId) return chat
+    return {
+      ...chat,
+      messages: chat.messages.map((message) => {
+        if (message.id !== key) return message
+        const added = e.replies.filter(
+          (reply) =>
+            !message.replies.some((existing) => normalizeReply(existing) === normalizeReply(reply)),
+        )
+        if (added.length === 0) return message
+        touched = true
+        return { ...message, replies: [...message.replies, ...added] }
+      }),
+    }
+  })
+  return touched ? { ...s, chats } : s
+}
+
+function normalizeReply(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[.!?…,;:]+$/, '')
 }
 
 // ---------------------------------------------------------------------------
@@ -1180,6 +1298,22 @@ function onListClick(s: AppState, index: number): AppState {
           },
         }
       }
+      if (action.kind === 'createEvent') {
+        const window = eventWindowOf(msg)
+        const messageId = anchorId(msg)
+        if (!window || !messageId) return s
+        return {
+          ...s,
+          screen: {
+            kind: 'eventConfirm',
+            chatId: scr.chatId,
+            msgIndex: scr.msgIndex,
+            messageId,
+            from: window.from,
+            to: window.to,
+          },
+        }
+      }
       if (action.kind === 'read') {
         // "Just read": the same local mark the SKIP? confirmation makes, without
         // the confirmation screen. The page sends it to Telegram (readHandler).
@@ -1189,6 +1323,7 @@ function onListClick(s: AppState, index: number): AppState {
           screen: { kind: 'chats' },
         }
       }
+      if (action.kind === 'thinking') return s
       // "Say it (text)" / "Say it (voice message)": tap starts, tap ends
       // (design-system §5.1). The outcome decides what the recording becomes.
       return listeningAt(s, scr.chatId, scr.msgIndex, action.kind === 'sayVoice' ? 'voice' : 'text')

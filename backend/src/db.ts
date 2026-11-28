@@ -50,6 +50,14 @@ export interface CachedReply {
   replies: string[]
 }
 
+/** The refresh token and the grant behind one Telegram login. */
+export interface GoogleAuthRow {
+  session_id: string
+  refresh_enc: string
+  scopes: string
+  connected_at: number
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS session (
   id TEXT PRIMARY KEY,
@@ -115,6 +123,20 @@ CREATE TABLE IF NOT EXISTS stt_cache (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (chat_id, message_id)
 );
+
+CREATE TABLE IF NOT EXISTS google_auth (
+  session_id TEXT PRIMARY KEY,
+  refresh_enc TEXT NOT NULL,
+  scopes TEXT NOT NULL DEFAULT '',
+  connected_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS llm_claim (
+  cache_key TEXT PRIMARY KEY,
+  answer TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
 `
 
 export class Db {
@@ -149,13 +171,16 @@ export class Db {
       }>
       for (const other of others) {
         this.db.prepare('DELETE FROM auth_token WHERE session_id = ?').run(other.id)
+        this.db.prepare('DELETE FROM google_auth WHERE session_id = ?').run(other.id)
       }
       this.db.prepare('DELETE FROM session WHERE id <> ?').run(row.id)
       if (others.length > 0) {
         // Replacing the account must not leave another login's message text in
-        // the LLM cache; `deleteSession` makes the same promise.
+        // the LLM cache or the prompt replay; `deleteSession` makes the same
+        // promise.
         this.db.exec('DELETE FROM llm_cache')
         this.db.exec('DELETE FROM stt_cache')
+        this.db.exec('DELETE FROM llm_claim')
       }
       this.db
         .prepare(
@@ -189,11 +214,13 @@ export class Db {
     this.transaction(() => {
       this.db.prepare('DELETE FROM auth_token WHERE session_id = ?').run(id)
       this.db.prepare('DELETE FROM settings WHERE session_id = ?').run(id)
+      this.db.prepare('DELETE FROM google_auth WHERE session_id = ?').run(id)
       this.db.prepare('DELETE FROM session WHERE id = ?').run(id)
       // The cache holds message-derived text; it must not outlive the account
       // and be served to a different login.
       this.db.exec('DELETE FROM llm_cache')
       this.db.exec('DELETE FROM stt_cache')
+      this.db.exec('DELETE FROM llm_claim')
     })
   }
 
@@ -387,6 +414,68 @@ export class Db {
       .run(chatId, messageId, text, Math.max(0, Math.round(seconds)), now)
   }
 
+  // ---- Google grant ------------------------------------------------------
+
+  putGoogleAuth(row: GoogleAuthRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO google_auth (session_id, refresh_enc, scopes, connected_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET
+           refresh_enc = excluded.refresh_enc,
+           scopes = excluded.scopes,
+           connected_at = excluded.connected_at`,
+      )
+      .run(row.session_id, row.refresh_enc, row.scopes, row.connected_at)
+  }
+
+  /** The encrypted refresh token; the plaintext never reaches this layer. */
+  getGoogleAuth(sessionId: string): GoogleAuthRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM google_auth WHERE session_id = ?')
+      .get(sessionId)
+    return (row as unknown as GoogleAuthRow | undefined) ?? null
+  }
+
+  deleteGoogleAuth(sessionId: string): void {
+    this.db.prepare('DELETE FROM google_auth WHERE session_id = ?').run(sessionId)
+  }
+
+  // ---- calendar-aware wave ----------------------------------------------
+
+  /**
+   * The first LLM answer verbatim, so the second provider call can replay it as
+   * the `assistant` turn, plus the exact prompt bytes that produced it: the
+   * second call must be the same session, not a rebuild that drifted by a
+   * minute ("сейчас 18:04") or by a refreshed feed. It is prompt-derived text
+   * and dies with the account, like `llm_cache`.
+   */
+  putLlmClaim(cacheKey: string, answer: string, prompt: string, now: number): void {
+    this.db
+      .prepare(
+        `INSERT INTO llm_claim (cache_key, answer, prompt, created_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(cache_key) DO UPDATE SET
+           answer = excluded.answer,
+           prompt = excluded.prompt,
+           created_at = excluded.created_at`,
+      )
+      .run(cacheKey, answer, prompt, now)
+  }
+
+  getLlmClaim(cacheKey: string, minCreatedAt: number): { answer: string; prompt: string } | null {
+    const row = this.db
+      .prepare('SELECT answer, prompt, created_at FROM llm_claim WHERE cache_key = ?')
+      .get(cacheKey) as unknown as
+      | { answer: string; prompt: string; created_at: number }
+      | undefined
+    if (!row || row.created_at < minCreatedAt) return null
+    return { answer: row.answer, prompt: row.prompt }
+  }
+
+  deleteExpiredLlmClaim(before: number): void {
+    this.db.prepare('DELETE FROM llm_claim WHERE created_at < ?').run(before)
+  }
+
   // ---- future auth tokens ------------------------------------------------
 
   addFutureToken(token: string, sessionId: string, now: number): void {
@@ -421,6 +510,8 @@ export class Db {
       this.db.exec('DELETE FROM llm_key')
       this.db.exec('DELETE FROM llm_cache')
       this.db.exec('DELETE FROM stt_cache')
+      this.db.exec('DELETE FROM llm_claim')
+      this.db.exec('DELETE FROM google_auth')
       this.db.exec('DELETE FROM future_token')
       this.db.exec('DELETE FROM pending')
       this.db.exec('DELETE FROM session')

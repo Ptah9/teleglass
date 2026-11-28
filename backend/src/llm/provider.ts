@@ -14,7 +14,7 @@
  */
 
 export interface ChatMessage {
-  role: 'system' | 'user'
+  role: 'system' | 'user' | 'assistant'
   content: string
 }
 
@@ -30,8 +30,15 @@ export class LlmError extends Error {
   }
 }
 
+/** What one provider call returns. The cache hit is diagnostics only. */
+export interface LlmCompletion {
+  content: string
+  /** `usage.prompt_cache_hit_tokens`; 0 when the provider does not report it. */
+  cacheHitTokens: number
+}
+
 export interface LlmClient {
-  complete(messages: ChatMessage[], opts: { model: string; timeoutMs: number }): Promise<string>
+  complete(messages: ChatMessage[], opts: { model: string; timeoutMs: number }): Promise<LlmCompletion>
 }
 
 /** Low on purpose: three options, not a creative essay. */
@@ -74,7 +81,14 @@ export function createOpenAiClient(baseUrl: string, apiKey: string): LlmClient {
         const first = Array.isArray(choices) ? (choices[0] as { message?: unknown }) : undefined
         const content = (first?.message as { content?: unknown } | undefined)?.content
         if (typeof content !== 'string') throw new LlmError('empty')
-        return content
+        const usage = (body as { usage?: unknown }).usage
+        const cacheHit = (usage as { prompt_cache_hit_tokens?: unknown } | undefined)
+          ?.prompt_cache_hit_tokens
+        return {
+          content,
+          cacheHitTokens:
+            typeof cacheHit === 'number' && Number.isFinite(cacheHit) && cacheHit > 0 ? cacheHit : 0,
+        }
       } catch (err) {
         if (err instanceof LlmError) throw err
         throw new LlmError(controller.signal.aborted ? 'timeout' : 'network')

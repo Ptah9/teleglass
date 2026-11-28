@@ -91,7 +91,11 @@ function makeLlm(overrides = {}) {
     },
     async replies(token, chatId, messageId) {
       calls.push(['replies', token, chatId, messageId])
-      return { summary: 's', replies: ['a', 'b', 'c'] }
+      return { summary: 's', replies: ['a', 'b'], calendar: null }
+    },
+    async calendarReplies(token, chatId, messageId) {
+      calls.push(['calendarReplies', token, chatId, messageId])
+      return { replies: ['c'] }
     },
     ...overrides,
   }
@@ -126,6 +130,37 @@ function makeVoice(overrides = {}) {
   return { voice, calls }
 }
 
+function makeGoogle(overrides = {}) {
+  const calls = []
+  const google = {
+    start(token) {
+      calls.push(['start', token])
+      return { url: 'https://accounts.google.com/o/oauth2/v2/auth?state=s' }
+    },
+    async callback(query) {
+      calls.push(['callback', query.get('state')])
+      return { status: 200, html: '<h1>Готово</h1>' }
+    },
+    status(token) {
+      calls.push(['status', token])
+      return { connected: true, expiresAt: null, scopes: ['a'] }
+    },
+    async disconnect(token) {
+      calls.push(['disconnect', token])
+    },
+    async freeBusy(token, from, to) {
+      calls.push(['freeBusy', token, from, to])
+      return { busy: [] }
+    },
+    async createEvent(token, input) {
+      calls.push(['createEvent', token, input])
+      return { id: 'evt-1', htmlLink: 'https://calendar.google.com/event?eid=1' }
+    },
+    ...overrides,
+  }
+  return { google, calls }
+}
+
 function request(method, path, { token, body, origin } = {}) {
   const headers = {}
   if (token) headers.authorization = `Bearer ${token}`
@@ -139,8 +174,9 @@ function deps(
   llm = makeLlm().llm,
   stt = makeStt().stt,
   voice = makeVoice().voice,
+  google = makeGoogle().google,
 ) {
-  return { auth: service, llm, stt, voice, log: silent, corsOrigins }
+  return { auth: service, llm, stt, voice, google, log: silent, corsOrigins }
 }
 
 test('GET /health answers the probe', async () => {
@@ -179,7 +215,7 @@ test('GET /llm/models lists the provider models and the chosen one', async () =>
   assert.deepEqual(calls[0], ['models', 't'])
 })
 
-test('POST /llm/replies passes both ids and returns three options', async () => {
+test('POST /llm/replies passes both ids and returns the first wave with its claim', async () => {
   const { service } = makeService()
   const { llm, calls } = makeLlm()
   const response = await handle(
@@ -190,8 +226,27 @@ test('POST /llm/replies passes both ids and returns three options', async () => 
     }),
   )
   assert.equal(response.status, 200)
-  assert.deepEqual(JSON.parse(response.body), { summary: 's', replies: ['a', 'b', 'c'] })
+  assert.deepEqual(JSON.parse(response.body), {
+    summary: 's',
+    replies: ['a', 'b'],
+    calendar: null,
+  })
   assert.deepEqual(calls.at(-1), ['replies', 't', 'user:1', '42'])
+})
+
+test('POST /llm/replies/calendar asks for the second wave', async () => {
+  const { service } = makeService()
+  const { llm, calls } = makeLlm()
+  const response = await handle(
+    deps(service, undefined, llm),
+    request('POST', '/llm/replies/calendar', {
+      token: 't',
+      body: JSON.stringify({ chatId: 'user:1', messageId: '42' }),
+    }),
+  )
+  assert.equal(response.status, 200)
+  assert.deepEqual(JSON.parse(response.body), { replies: ['c'] })
+  assert.deepEqual(calls.at(-1), ['calendarReplies', 't', 'user:1', '42'])
 })
 
 test('a broken replies request is 400 and never reaches the LLM', async () => {
@@ -648,4 +703,129 @@ test('POST /messages/:id/transcribe decodes both ids', async () => {
   assert.equal(response.status, 200)
   assert.deepEqual(JSON.parse(response.body), { text: 'voice text' })
   assert.deepEqual(calls.at(-1), ['transcribeMessage', 't', 'user:1', '42'])
+})
+
+test('GET /google/start is a 302 to Google for a browser, JSON with the URL for the WebView', async () => {
+  const { service } = makeService()
+  const { google, calls } = makeGoogle()
+  const response = await handle(
+    deps(service, undefined, undefined, undefined, undefined, google),
+    request('GET', '/google/start', { token: 't' }),
+  )
+  assert.equal(response.status, 302)
+  assert.match(response.headers.Location, /^https:\/\/accounts\.google\.com\//)
+  assert.equal(response.body, '')
+
+  // The WebView cannot follow a cross-origin 302 with our bearer header, so it
+  // asks for the URL and opens it itself.
+  const json = await handle(
+    deps(service, undefined, undefined, undefined, undefined, google),
+    {
+      ...request('GET', '/google/start', { token: 't' }),
+      headers: { authorization: 'Bearer t', accept: 'application/json' },
+    },
+  )
+  assert.equal(json.status, 200)
+  assert.match(JSON.parse(json.body).url, /^https:\/\/accounts\.google\.com\//)
+  assert.deepEqual(calls.at(-1), ['start', 't'])
+})
+
+test('GET /google/callback answers a page with the state, no bearer', async () => {
+  const { service } = makeService()
+  const { google, calls } = makeGoogle()
+  const response = await handle(
+    deps(service, undefined, undefined, undefined, undefined, google),
+    request('GET', '/google/callback?state=abc&code=c'),
+  )
+  assert.equal(response.status, 200)
+  assert.match(response.headers['Content-Type'], /text\/html/)
+  assert.match(response.body, /Готово/)
+  assert.deepEqual(calls.at(-1), ['callback', 'abc'])
+})
+
+test('GET /google/status and DELETE /google carry the session', async () => {
+  const { service } = makeService()
+  const { google, calls } = makeGoogle()
+  const status = await handle(
+    deps(service, undefined, undefined, undefined, undefined, google),
+    request('GET', '/google/status', { token: 't' }),
+  )
+  assert.equal(status.status, 200)
+  assert.equal(JSON.parse(status.body).connected, true)
+  assert.deepEqual(calls.at(-1), ['status', 't'])
+
+  const removed = await handle(
+    deps(service, undefined, undefined, undefined, undefined, google),
+    request('DELETE', '/google', { token: 't' }),
+  )
+  assert.equal(removed.status, 200)
+  assert.deepEqual(JSON.parse(removed.body), { ok: true })
+  assert.deepEqual(calls.at(-1), ['disconnect', 't'])
+})
+
+test('GET /google/freebusy passes the requested window through', async () => {
+  const { service } = makeService()
+  const { google, calls } = makeGoogle()
+  const response = await handle(
+    deps(service, undefined, undefined, undefined, undefined, google),
+    request('GET', '/google/freebusy?from=2026-11-28T00:00:00Z&to=2026-11-29T00:00:00Z', {
+      token: 't',
+    }),
+  )
+  assert.equal(response.status, 200)
+  assert.deepEqual(JSON.parse(response.body), { busy: [] })
+  assert.deepEqual(calls.at(-1), [
+    'freeBusy',
+    't',
+    '2026-11-28T00:00:00Z',
+    '2026-11-29T00:00:00Z',
+  ])
+})
+
+test('POST /google/event passes the window and the title, and answers the created id', async () => {
+  const { service } = makeService()
+  const { google, calls } = makeGoogle()
+  const body = {
+    chatId: 'user:1',
+    messageId: '42',
+    title: 'Встреча · Иван',
+    from: '2026-12-01T12:00:00+03:00',
+    to: '2026-12-01T13:00:00+03:00',
+  }
+  const response = await handle(
+    deps(service, undefined, undefined, undefined, undefined, google),
+    request('POST', '/google/event', { token: 't', body: JSON.stringify(body) }),
+  )
+  assert.equal(response.status, 200)
+  assert.deepEqual(JSON.parse(response.body), {
+    id: 'evt-1',
+    htmlLink: 'https://calendar.google.com/event?eid=1',
+  })
+  assert.deepEqual(calls.at(-1), ['createEvent', 't', body])
+})
+
+test('POST /google/event without a window is 400 and never reaches Google', async () => {
+  const { service } = makeService()
+  const { google, calls } = makeGoogle()
+  const full = {
+    chatId: 'user:1',
+    messageId: '42',
+    title: 'Встреча · Иван',
+    from: '2026-12-01T12:00:00+03:00',
+    to: '2026-12-01T13:00:00+03:00',
+  }
+  for (const broken of [
+    { ...full, from: undefined },
+    { ...full, to: undefined },
+    { ...full, from: '' },
+    { ...full, messageId: '' },
+  ]) {
+    const response = await handle(
+      deps(service, undefined, undefined, undefined, undefined, google),
+      request('POST', '/google/event', { token: 't', body: JSON.stringify(broken) }),
+    )
+    assert.equal(response.status, 400)
+    assert.deepEqual(JSON.parse(response.body), { error: 'unknown' })
+  }
+  assert.equal(calls.length, 0)
 })

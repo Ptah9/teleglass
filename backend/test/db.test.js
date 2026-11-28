@@ -21,6 +21,8 @@ test('sessions, tokens and single-account replacement', () => {
     // The cache holds other people's words: a new account must not inherit them.
     db.putSttCache('user:1', '10', 'hello there', 1, 1)
     assert.equal(db.getSttCache('user:1', '10')?.text, 'hello there')
+    db.putGoogleAuth({ session_id: 's1', refresh_enc: 'v1:a:b:c', scopes: 'cal', connected_at: 1 })
+    db.putLlmClaim('key', '{"replies":["hi"]}', '[]', 1)
 
     db.saveSession({
       id: 's2',
@@ -35,12 +37,19 @@ test('sessions, tokens and single-account replacement', () => {
     assert.equal(db.sessionIdByTokenHash('hash1'), null)
     assert.equal(db.getSession('s2')?.user_id, '43')
     assert.equal(db.getSttCache('user:1', '10'), null)
+    // The Google grant and the prompt replay are the replaced account's too.
+    assert.equal(db.getGoogleAuth('s1'), null)
+    assert.equal(db.getLlmClaim('key', 0), null)
 
     db.putSttCache('user:43', '11', 'second account', 1, 2)
+    db.putGoogleAuth({ session_id: 's2', refresh_enc: 'v1:d:e:f', scopes: 'cal', connected_at: 2 })
+    db.putLlmClaim('key2', '{"replies":["yo"]}', '[]', 2)
     db.deleteSession('s2')
     assert.equal(db.getSession('s2'), null)
     assert.equal(db.sessionIdByTokenHash('hash1'), null)
     assert.equal(db.getSttCache('user:43', '11'), null)
+    assert.equal(db.getGoogleAuth('s2'), null)
+    assert.equal(db.getLlmClaim('key2', 0), null)
   } finally {
     db.close()
   }

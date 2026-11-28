@@ -44,6 +44,10 @@ export interface Config {
   whisperUrl: string
   /** `ggml-small.bin`; missing model is `502 stt`, not a crash. */
   whisperModel: string
+  /** Google OAuth client for Calendar; all three null = the block is off. */
+  googleClientId: string | null
+  googleClientSecret: string | null
+  googleRedirectUri: string | null
 }
 
 export function parseConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -120,6 +124,9 @@ export function parseConfig(env: NodeJS.ProcessEnv = process.env): Config {
     llmModels,
     whisperUrl,
     whisperModel,
+    googleClientId: emptyToNull(env.GOOGLE_CLIENT_ID),
+    googleClientSecret: emptyToNull(env.GOOGLE_CLIENT_SECRET),
+    googleRedirectUri: emptyToNull(env.GOOGLE_REDIRECT_URI),
   }
 }
 

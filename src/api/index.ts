@@ -94,7 +94,13 @@ export const api: Api = {
   putSettings: async (payload) => (await ready()).putSettings(payload),
   setLlmKey: async (apiKey) => (await ready()).setLlmKey(apiKey),
   replies: async (chatId, messageId) => (await ready()).replies(chatId, messageId),
+  calendarReplies: async (chatId, messageId) =>
+    (await ready()).calendarReplies(chatId, messageId),
   llmModels: async () => (await ready()).llmModels(),
+  googleStatus: async () => (await ready()).googleStatus(),
+  googleStart: async () => (await ready()).googleStart(),
+  googleDisconnect: async () => (await ready()).googleDisconnect(),
+  createEvent: async (input) => (await ready()).createEvent(input),
 }
 
 /** Demo flags are read synchronously; the screens use this before the probe. */

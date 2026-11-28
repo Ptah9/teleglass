@@ -85,11 +85,37 @@ export interface Transcript {
 }
 
 /** What the LLM returns for one message. */
+export interface CalendarWindow {
+  from: string
+  to: string
+}
+
 export interface LlmReply {
   /** ≤ 90 characters; empty for a message that fits the CHAT body. */
   summary: string
-  /** Exactly three options, each ≤ 120 characters. */
+  /** One or two options, each ≤ 120 characters (v0.8: the calendar wave may add one). */
   replies: string[]
+  /** Set only when the conversation asks about time or a meeting. */
+  calendar: CalendarWindow | null
+}
+
+/** One busy interval from `/google/freebusy`. */
+export interface BusyInterval {
+  from: string
+  to: string
+}
+
+/** T3's Google block: a status, never a token. */
+export interface GoogleStatus {
+  connected: boolean
+  expiresAt: string | null
+  scopes: string[]
+  needsAuth?: boolean
+}
+/** What `/google/event` answers: the glasses show only the day and time. */
+export interface CreatedEvent {
+  id: string
+  htmlLink: string
 }
 
 export interface LlmModelInfo {
@@ -145,8 +171,39 @@ export interface Api {
    * `llm` error: the glasses show NO REPLIES instead of invented text.
    */
   replies(chatId: string, messageId: string): Promise<LlmReply>
+  /**
+   * The calendar-aware wave: at most one more variant. Called after the first
+   * options are on screen; a failure is an empty list, never an error screen.
+   */
+  calendarReplies(chatId: string, messageId: string): Promise<{ replies: string[] }>
   /** Models advertised by the backend; `current` is what it would use now. */
   llmModels(): Promise<LlmModels>
+  /**
+   * The Google Calendar grant as T3 shows it. A status, never a token:
+   * `connected`, the refresh-token expiry and whether Google revoked the grant.
+   */
+  googleStatus(): Promise<GoogleStatus>
+  /**
+   * The consent URL for this session. The phone shows it as text and opens it
+   * in a real browser on the laptop: Google's sign-in does not work inside the
+   * Even WebView, and `localhost:8787` there would be the phone, not the server.
+   */
+  googleStart(): Promise<{ url: string }>
+  /** Revokes the grant at Google and forgets the stored refresh token. */
+  googleDisconnect(): Promise<void>
+  /**
+   * Inserts the meeting of the message's calendar window into the primary
+   * calendar. The window is the model's (`calendar: {from,to}`), never parsed
+   * from the option text. The same chat, message and window is one meeting:
+   * a retry answers with the event that already exists.
+   */
+  createEvent(input: {
+    chatId: string
+    messageId: string
+    title: string
+    from: string
+    to: string
+  }): Promise<CreatedEvent>
   /**
    * Sends `text` into the dialog as this account. `messageId` is the message
    * being answered and anchors Telegram's `random_id`, so a retry after a

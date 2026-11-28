@@ -69,12 +69,36 @@ export interface Page {
   onRefresh(cb: (() => void) | null): void
   /** REPLIES opened on a real message and needs options from the backend. */
   onReplies(cb: ((chatId: string, messageId: string) => void) | null): void
-  /** The LLM answered (or refused): options for one message, `null` = failed. */
+  /**
+   * The LLM answered (or refused): options for one message, `null` = failed.
+   * The calendar claim travels with the answer; the WebView decides whether to
+   * ask for the second wave.
+   */
   applyReplies(
     chatId: string,
     messageId: string,
-    result: { summary: string; replies: string[] } | null,
+    result: { summary: string; replies: string[]; calendar: { from: string; to: string } | null } | null,
   ): void
+  /** The calendar-aware wave: zero or one more option, appended. */
+  applyCalendarReplies(chatId: string, messageId: string, replies: string[]): void
+  /**
+   * The meeting confirmation was tapped: the WebView inserts the event from the
+   * window the first LLM answer named. `title` is built here (`event.title`)
+   * because the page owns the dictionary.
+   */
+  onCreateEvent(
+    cb:
+      | ((input: {
+          chatId: string
+          messageId: string
+          title: string
+          from: string
+          to: string
+        }) => void)
+      | null,
+  ): void
+  /** The insert is over: EVENT CREATED or NOT CREATED (with a retry). */
+  applyEventResult(result: { chatId: string; messageId: string; ok: boolean }): void
   /**
    * SENDING opened and a real message is behind it: the WebView sends the text
    * and answers through `applySend`. The page holds no token and no network.
@@ -161,10 +185,22 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
   let incomingTranscriptHandler: ((chatId: string, messageId: string) => void) | null = null
   /** Set by the WebView: it uploads the recording as a voice note. */
   let voiceHandler: ((chatId: string, messageId: string, pcm: Uint8Array) => void) | null = null
+  /** Set by the WebView: it inserts the meeting, the page shows the result. */
+  let eventHandler:
+    | ((input: {
+        chatId: string
+        messageId: string
+        title: string
+        from: string
+        to: string
+      }) => void)
+    | null = null
   /** Requests already sent, so a tick does not ask twice for one message. */
   const repliesInFlight = new Set<string>()
   /** Sends in flight, keyed by `chatId#messageId`: the clock must not resolve them. */
   const sendsInFlight = new Set<string>()
+  /** Meeting inserts in flight, same key: one attempt per message. */
+  const eventsInFlight = new Set<string>()
   /** Voice messages whose transcript was already asked for. */
   const transcriptsInFlight = new Set<string>()
   /** The last recording: HEARD can send it as a voice note (task v0.7 §7). */
@@ -354,6 +390,7 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
     maybeRequestReplies()
     maybeRequestSend()
     maybeRequestVoice()
+    maybeRequestEvent()
     maybeRequestIncomingTranscript()
   }
 
@@ -400,28 +437,24 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
   }
 
   /**
-   * REPLIES opens on a skeleton and asks the WebView for options. The page owns
-   * the decision (configured? real message?), the WebView owns the request; the
-   * in-flight set keeps the 200 ms tick from asking twice for one message.
+   * REPLIES opens with its two actions and asks the WebView for the first wave
+   * when the screen says one is pending. The page owns the decision (configured?
+   * real message?), the WebView owns the request; the in-flight set keeps the
+   * 200 ms tick from asking twice for one message. v0.8 does not wait for a
+   * voice transcript: the actions work, the variants follow.
    */
   function maybeRequestReplies(): void {
     const scr = s.screen
-    if (scr.kind !== 'repliesLoading') return
+    if (scr.kind !== 'replies') return
     const chat = chatById(s, scr.chatId)
     const msg = chat ? unreadMsgs(chat, s.read)[scr.msgIndex] : undefined
-    if (!msg?.remoteId || replyHandler === null) {
-      // Nothing to ask: never leave the skeleton spinning forever.
+    if (!msg?.remoteId || !s.llmConfigured || msg.repliesReady || !msg.repliesPending) return
+    if (replyHandler === null) {
       console.warn('[teleglass] replies were requested with no way to fetch them')
-      publish(reduce(s, { type: 'gesture', gesture: 'doubleClick' }))
       return
     }
     const key = `${scr.chatId}#${msg.remoteId}`
     if (repliesInFlight.has(key)) return
-    // Options for a voice note must answer the spoken words, not the label
-    // "Voice message". The scan transcribes unread notes in the background and
-    // puts the message on screen first; while it has no verdict the skeleton
-    // waits. `failed` is a verdict too: then the label is all we have.
-    if (msg.voice && msg.transcript === undefined && incomingTranscriptHandler !== null) return
     repliesInFlight.add(key)
     replyHandler(scr.chatId, msg.remoteId)
   }
@@ -474,6 +507,57 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
     if (sendsInFlight.has(key)) return
     sendsInFlight.add(key)
     sendHandler(scr.chatId, scr.messageId, scr.reply, scr.mode)
+  }
+
+  /**
+   * EVENT? → EVENT SENDING: the WebView inserts the meeting from the window the
+   * first LLM answer named. The title is built here: the page owns the
+   * dictionary, the reducer does not.
+   */
+  function maybeRequestEvent(): void {
+    const scr = s.screen
+    if (scr.kind !== 'eventSending') return
+    if (s.backendDown) {
+      // The lever means "backend not responding": nothing can be inserted, and
+      // EVENT SENDING has no clock of its own, so it must not wait for an answer
+      // that will never come.
+      console.warn('[teleglass] the meeting was not attempted: backend is down')
+      publish(
+        reduce(s, {
+          type: 'eventResult',
+          chatId: scr.chatId,
+          messageId: scr.messageId,
+          ok: false,
+        }),
+      )
+      return
+    }
+    const key = `${scr.chatId}#${scr.messageId}`
+    if (eventsInFlight.has(key)) return
+    if (eventHandler === null) {
+      // No way to insert: never leave the screen waiting on nothing.
+      console.warn('[teleglass] the meeting was not attempted: no handler')
+      publish(
+        reduce(s, {
+          type: 'eventResult',
+          chatId: scr.chatId,
+          messageId: scr.messageId,
+          ok: false,
+        }),
+      )
+      return
+    }
+    const chat = chatById(s, scr.chatId)
+    const t = makeT(s.lang)
+    const title = t('event.title', { chat: chat?.person ?? '' })
+    eventsInFlight.add(key)
+    eventHandler({
+      chatId: scr.chatId,
+      messageId: scr.messageId,
+      title,
+      from: scr.from,
+      to: scr.to,
+    })
   }
 
   /**
@@ -549,8 +633,7 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
     if (
       scr.kind === 'chat' ||
       scr.kind === 'fulltext' ||
-      scr.kind === 'replies' ||
-      scr.kind === 'repliesLoading'
+      scr.kind === 'replies'
     ) {
       const chat = chatById(s, scr.chatId)
       const msg = chat ? unreadMsgs(chat, s.read)[scr.msgIndex] : undefined
@@ -735,10 +818,14 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
   function applyReplies(
     chatId: string,
     messageId: string,
-    result: { summary: string; replies: string[] } | null,
+    result: {
+      summary: string
+      replies: string[]
+      calendar: { from: string; to: string } | null
+    } | null,
   ): void {
     repliesInFlight.delete(`${chatId}#${messageId}`)
-    const ok = result !== null && result.replies.length === 3
+    const ok = result !== null && result.replies.length > 0
     const next = reduce(s, {
       type: 'llmReplies',
       chatId,
@@ -746,14 +833,15 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
       ok,
       summary: result?.summary ?? '',
       replies: result?.replies ?? [],
+      calendar: result?.calendar ?? null,
     })
     if (next === s) {
       // The message left the feed while the request ran (the phone read the chat
       // or the feed refreshed). Nothing will show and no new request will start,
-      // so do not leave the skeleton on screen: go back to the chat, as the
-      // double tap would. If the screen already moved to another message of the
-      // same chat, that message has its own request - leave it alone.
-      if (s.screen.kind === 'repliesLoading' && s.screen.chatId === chatId) {
+      // so do not leave an open REPLIES on a missing message: go back to the
+      // chat, as the double tap would. If the screen already moved to another
+      // message of the same chat, that message has its own request - leave it.
+      if (s.screen.kind === 'replies' && s.screen.chatId === chatId) {
         const chat = chatById(s, chatId)
         const shown = chat ? unreadMsgs(chat, s.read)[s.screen.msgIndex] : undefined
         const busy = shown?.remoteId
@@ -769,6 +857,12 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
     publish(next)
   }
 
+  /** The second wave lands after the first options are already on screen. */
+  function applyCalendarReplies(chatId: string, messageId: string, replies: string[]): void {
+    if (replies.length === 0) return
+    publish(reduce(s, { type: 'llmCalendarReplies', chatId, messageId, replies }))
+  }
+
   /** The send is over. The answer names its attempt; a stale one is ignored. */
   function applySend(result: {
     chatId: string
@@ -779,6 +873,12 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
   }): void {
     sendsInFlight.delete(`${result.chatId}#${result.messageId}`)
     publish(reduce(s, { type: 'sendResult', ...result }))
+  }
+
+  /** The insert is over: EVENT CREATED or NOT CREATED with its retry. */
+  function applyEventResult(result: { chatId: string; messageId: string; ok: boolean }): void {
+    eventsInFlight.delete(`${result.chatId}#${result.messageId}`)
+    publish(reduce(s, { type: 'eventResult', ...result }))
   }
 
   /**
@@ -800,6 +900,22 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
 
   function onMark(cb: ((chatId: string, messageId: string) => void) | null): void {
     readHandler = cb
+  }
+
+  function onCreateEvent(
+    cb:
+      | ((input: {
+          chatId: string
+          messageId: string
+          title: string
+          from: string
+          to: string
+        }) => void)
+      | null,
+  ): void {
+    eventHandler = cb
+    // Same rule as SENDING: a handler that arrives late still gets the attempt.
+    if (cb !== null) maybeRequestEvent()
   }
 
   function onTranscript(cb: ((chatId: string, attempt: number, pcm: Uint8Array) => void) | null): void {
@@ -887,6 +1003,9 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
     onRefresh,
     onReplies,
     applyReplies,
+    applyCalendarReplies,
+    onCreateEvent,
+    applyEventResult,
     onSend,
     applySend,
     applyUnread,

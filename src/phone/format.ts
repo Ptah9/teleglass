@@ -59,3 +59,12 @@ export function clockTime(iso: string): string {
   const m = String(date.getMinutes()).padStart(2, '0')
   return `${h}:${m}`
 }
+
+/** `05.12` — the Google grant expiry in T3 ("connected until 05.12"). */
+export function dayMonth(iso: string): string {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return ''
+  const d = String(date.getDate()).padStart(2, '0')
+  const m = String(date.getMonth() + 1).padStart(2, '0')
+  return `${d}.${m}`
+}
