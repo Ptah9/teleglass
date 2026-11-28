@@ -28,7 +28,7 @@ import {
 } from '../contract.js'
 import { decrypt, encrypt } from '../crypto.js'
 import { Db, type SessionRow } from '../db.js'
-import { maskPhone, stripControl, type Logger } from '../log.js'
+import { isInvisible, maskPhone, stripControl, type Logger } from '../log.js'
 import type { AuthService, VoiceAudio, VoiceFile } from '../service.js'
 import { raceTimeout } from '../timeout.js'
 import { hashToken, newBearerToken } from '../tokens.js'
@@ -1641,13 +1641,13 @@ function messageTextOf(message: Api.TypeMessage): string {
   return previewOf(message)
 }
 
-/** Author's newlines stay; other control characters would break the screen. */
+/** Author's newlines stay; other control and invisible characters would break the screen. */
 function screenText(value: string): string {
   let out = ''
   for (const char of value.replace(/\r\n?/g, '\n')) {
     const code = char.codePointAt(0) ?? 0
     if (char === '\n') out += '\n'
-    else if (code < 0x20 || code === 0x7f) out += ' '
+    else if (isInvisible(code)) out += ' '
     else out += char
   }
   return out.replace(/\n{3,}/g, '\n\n').trim()

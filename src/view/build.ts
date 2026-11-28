@@ -1,11 +1,5 @@
 import type { TFunc } from '../i18n'
-import {
-  chatById,
-  chatLabel,
-  eventWindowOf,
-  unreadMsgs,
-  visibleChats,
-} from '../state/reducer'
+import { chatById, chatLabel, unreadMsgs, visibleChats } from '../state/reducer'
 import type { AppState, Screen } from '../state/types'
 import { clipLines, cutBytes, cutChars, cutToChars, cutToPx, byteLength, lineCount, textWidth } from '../state/wrap'
 import * as LINES from '../state/limits'
@@ -421,7 +415,6 @@ function repliesView(s: AppState, t: TFunc): View {
       ),
     ),
     ...(msg.repliesPending ? [cutBytes(t('replies.thinking'), LIST_ITEM_BYTES)] : []),
-    ...(eventWindowOf(msg) ? [cutBytes(t('options.createEvent'), LIST_ITEM_BYTES)] : []),
     cutBytes(t('options.justRead'), LIST_ITEM_BYTES),
   ]
 
@@ -620,7 +613,14 @@ function sentView(s: AppState, t: TFunc): View {
       capture: true,
     },
     { id: 'sub', slot: 'sub', content: stamp, level: LVL.caption },
-    { id: 'footer', slot: 'footer', content: t('sent.hint'), level: LVL.caption },
+    {
+      id: 'footer',
+      slot: 'footer',
+      // The receipt is where the meeting is offered (v0.8.3): a second tap
+      // opens the confirmation, double tap just leaves.
+      content: t(scr.window ? 'event.afterSend' : 'sent.hint'),
+      level: LVL.caption,
+    },
   ])
   return { shape: shapeOf(texts), texts }
 }

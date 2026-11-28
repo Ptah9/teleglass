@@ -6,13 +6,41 @@ import { ContractError } from '../dist/contract.js'
 import { decrypt, encrypt } from '../dist/crypto.js'
 import { Db } from '../dist/db.js'
 import { langOf, scriptOf } from '../dist/llm/lang.js'
-import { calendarUserMessage, contextWindow } from '../dist/llm/prompt.js'
+import {
+  buildSystem,
+  calendarUserMessage,
+  contextWindow,
+  freeFrom,
+  nowLine,
+} from '../dist/llm/prompt.js'
 import { LlmService, parseAnswer, parseCalendarAnswer } from '../dist/llm/service.js'
 import { createOpenAiClient, LlmError } from '../dist/llm/provider.js'
 import { Logger } from '../dist/log.js'
 import { hashToken } from '../dist/tokens.js'
 
 const TOKEN = 'test-bearer-token'
+
+test('nowLine: today and tomorrow are spelled out', () => {
+  // Measured 29.11.2026: on a Sunday the model read «следующий понедельник»
+  // as a week ahead and answered 07.12, so the window fell outside the cached
+  // week and the second wave never ran. "Завтра пн 30.11" removes the counting.
+  assert.equal(
+    nowLine(Date.parse('2026-11-29T00:01:00+03:00')),
+    'Сейчас вс 29.11.2026 00:01 MSK. Завтра пн 30.11.',
+  )
+  // Across a month end, and at the last hour of the day.
+  assert.equal(
+    nowLine(Date.parse('2026-11-30T23:50:00+03:00')),
+    'Сейчас пн 30.11.2026 23:50 MSK. Завтра вт 01.12.',
+  )
+})
+
+test('the system prompt tells the model how to read relative dates', () => {
+  const system = buildSystem('ru', 'short', false, nowLine(Date.parse('2026-11-29T00:01:00+03:00')))
+  assert.match(system, /ближайший будущий понедельник/)
+  assert.match(system, /если сегодня воскресенье/i)
+  assert.match(system, /Завтра пн 30\.11/)
+})
 
 function config(overrides = {}) {
   return {
@@ -700,7 +728,7 @@ test('the calendar wave replays the same prompt, the first answer and the busy s
     assert.equal(replay[base.length].role, 'assistant')
     assert.equal(replay[base.length].content, first)
     assert.match(replay.at(-1).content, /^Занято: .+; остальное свободно\./)
-    assert.match(replay.at(-1).content, /Дай ещё один вариант/)
+    assert.match(replay.at(-1).content, /Дай один новый вариант/)
     assert.equal(client.calls[1].opts.timeoutMs, 6000)
     // The first prompt knows the moment but not the busy week: options that do
     // not depend on the calendar must arrive without waiting for Google.
@@ -738,10 +766,17 @@ test('the calendar rules and the current moment are always in the prompt, the we
     // someone else's meeting sits in the same block as the rest.
     assert.match(system, /Если в данных календаря есть название события/)
     assert.match(system, /не пересказывай чужие встречи без нужды/)
+    // v0.8.3: the busy block and «Свободно с …» are the only time facts; any
+    // other alternative the model invents lands inside a busy hour.
+    assert.match(system, /Не предлагай время внутри «Занято»/)
+    assert.match(system, /бери только «Свободно с …»/)
     // The moment is needed to resolve «завтра»; the busy week is not needed
     // until the model has asked for a window.
     assert.match(system, /Сейчас [а-я]{2} \d{2}\.\d{2}\.\d{4} \d{2}:\d{2} MSK\./)
-    assert.doesNotMatch(system, /Занято/)
+    // The rules may name «Занято»/«Свободно с», but no actual busy data or slot
+    // is in the first prompt.
+    assert.doesNotMatch(system, /Занято: /)
+    assert.doesNotMatch(system, /Свободно с \d{2}/)
   } finally {
     s.close()
   }
@@ -803,9 +838,12 @@ test('no calendar claim, no Google or a window outside the week: no second call'
     { first: JSON.stringify({ summary: '', replies: ['Да.'], calendar: null }), google: true },
     { first: calendarAnswer(window), google: false },
     {
+      // A past window is outside the week too: no data, no second call. (A
+      // future window within 60 days is answered by a day query since v0.8.3 —
+      // see the tests below.)
       first: calendarAnswer({
-        from: new Date(Date.now() + 30 * 24 * 3600_000).toISOString(),
-        to: new Date(Date.now() + 30 * 24 * 3600_000 + 3600_000).toISOString(),
+        from: new Date(Date.now() - 2 * 24 * 3600_000).toISOString(),
+        to: new Date(Date.now() - 2 * 24 * 3600_000 + 3600_000).toISOString(),
       }),
       google: true,
     },
@@ -836,7 +874,9 @@ test('no calendar claim, no Google or a window outside the week: no second call'
 test('the second answer is strictly zero or one option', () => {
   assert.deepEqual(parseCalendarAnswer('{"replies": []}'), [])
   assert.deepEqual(parseCalendarAnswer('{"replies": [" 1. Привет "] }'), ['Привет'])
-  assert.equal(parseCalendarAnswer('{"replies": ["a", "b"]}'), null)
+  // The second wave now replaces the first set, so two options are legal.
+  assert.deepEqual(parseCalendarAnswer('{"replies": ["a", "b"]}'), ['a', 'b'])
+  assert.equal(parseCalendarAnswer('{"replies": ["a", "b", "c"]}'), null)
   assert.equal(parseCalendarAnswer('not json'), null)
 })
 
@@ -912,7 +952,7 @@ test('no titles from Google: the second call is exactly the old busy line', asyn
   }
 })
 
-test('the events block stays within 400 characters', () => {
+test('the data block stays within 400 characters, free time line included', () => {
   const from = Date.parse('2026-12-01T12:00:00+03:00')
   const events = Array.from({ length: 8 }, (_, i) => ({
     from: from + i * 600_000,
@@ -925,13 +965,14 @@ test('the events block stays within 400 characters', () => {
     events,
     from,
     from + 4 * 3600_000,
+    from + 4 * 3600_000 + 15 * 60_000,
   )
-  const head = text.slice(0, text.indexOf(' Дай ещё один вариант'))
-  const block = head.replace(/^В это время: /, '').replace(/\. Остальное свободно\.$/, '')
-  assert.ok(block.length <= 400, `block is ${block.length} characters`)
+  const head = text.slice(0, text.indexOf(' Дай один новый вариант'))
+  assert.ok(head.length <= 400, `block is ${head.length} characters`)
+  assert.match(head, /Свободно с \d{2}:\d{2}\.$/)
   // The overflow is dropped from the end, not cut mid-title.
-  assert.ok((block.match(/«/g) ?? []).length < events.length)
-  for (const match of block.matchAll(/«([^»]*)»/g)) {
+  assert.ok((head.match(/«/g) ?? []).length < events.length)
+  for (const match of head.matchAll(/«([^»]*)»/g)) {
     assert.equal(match[1], 'Очень длинное название встречи, обрезанное')
   }
 })
@@ -951,9 +992,344 @@ test('a private event is its time only, and an address never prints', () => {
     ],
     from,
     from + 3 * 3600_000,
+    null,
   )
-  const head = text.slice(0, text.indexOf(' Дай ещё один вариант'))
+  const head = text.slice(0, text.indexOf(' Дай один новый вариант'))
   assert.match(head, /^В это время: \d{2}:\d{2}–\d{2}:\d{2}; /)
   assert.equal((head.match(/«/g) ?? []).length, 1)
   assert.ok(!head.includes('team@'))
+})
+
+// ---------------------------------------------------------------------------
+// v0.8.3: «Свободно с …». The model used to see the end of the event and still
+// offer an hour inside the merged busy block. The gap is computed here, and it
+// is the only alternative the prompt allows.
+// ---------------------------------------------------------------------------
+
+const WEEK_END = Date.parse('2026-12-07T00:00:00+03:00')
+
+test('free time starts at the end of the busy block, same day', () => {
+  const busy = {
+    intervals: [
+      {
+        from: Date.parse('2026-11-30T11:50:00+03:00'),
+        to: Date.parse('2026-11-30T13:20:00+03:00'),
+      },
+    ],
+    almostFull: false,
+  }
+  assert.equal(
+    freeFrom(busy, Date.parse('2026-11-30T13:00:00+03:00'), WEEK_END),
+    Date.parse('2026-11-30T13:20:00+03:00'),
+  )
+})
+
+test('free time on another day prints the date', () => {
+  const busy = {
+    intervals: [
+      {
+        from: Date.parse('2026-11-30T13:00:00+03:00'),
+        to: Date.parse('2026-11-30T18:00:00+03:00'),
+      },
+      {
+        from: Date.parse('2026-11-30T18:00:00+03:00'),
+        to: Date.parse('2026-12-01T08:00:00+03:00'),
+      },
+    ],
+    almostFull: false,
+  }
+  const free = freeFrom(busy, Date.parse('2026-11-30T13:00:00+03:00'), WEEK_END)
+  assert.equal(free, Date.parse('2026-12-01T08:00:00+03:00'))
+
+  const text = calendarUserMessage(
+    busy,
+    [],
+    Date.parse('2026-11-30T12:00:00+03:00'),
+    Date.parse('2026-11-30T13:00:00+03:00'),
+    free,
+  )
+  assert.match(text, /Свободно с 01\.12 08:00\./)
+})
+
+test('a gap of 14 minutes is not free, a gap of 16 is', () => {
+  const after = Date.parse('2026-11-30T13:20:00+03:00')
+  const fourteen = {
+    intervals: [
+      {
+        from: Date.parse('2026-11-30T13:34:00+03:00'),
+        to: Date.parse('2026-11-30T15:00:00+03:00'),
+      },
+    ],
+    almostFull: false,
+  }
+  // Too short to plan: the answer is the end of the next block, not 13:20.
+  assert.equal(freeFrom(fourteen, after, WEEK_END), Date.parse('2026-11-30T15:00:00+03:00'))
+
+  const sixteen = {
+    intervals: [
+      {
+        from: Date.parse('2026-11-30T13:36:00+03:00'),
+        to: Date.parse('2026-11-30T15:00:00+03:00'),
+      },
+    ],
+    almostFull: false,
+  }
+  assert.equal(freeFrom(sixteen, after, WEEK_END), after)
+})
+
+test('no free time before the week ends is null, and the prompt says so', () => {
+  const after = Date.parse('2026-11-30T13:00:00+03:00')
+  const busy = { intervals: [{ from: after, to: WEEK_END }], almostFull: false }
+  assert.equal(freeFrom(busy, after, WEEK_END), null)
+
+  // A tail shorter than 15 minutes is not a slot either.
+  const tail = {
+    intervals: [{ from: after, to: WEEK_END - 5 * 60_000 }],
+    almostFull: false,
+  }
+  assert.equal(freeFrom(tail, after, WEEK_END), null)
+
+  const text = calendarUserMessage(busy, [], after, after, null)
+  assert.match(text, /Свободного времени на неделе нет\./)
+})
+
+test('without events the old busy line stays and the free line is added', () => {
+  const from = Date.parse('2026-11-30T12:00:00+03:00')
+  const to = Date.parse('2026-11-30T13:00:00+03:00')
+  const text = calendarUserMessage(
+    { intervals: [], almostFull: false },
+    [],
+    from,
+    to,
+    Date.parse('2026-11-30T14:10:00+03:00'),
+  )
+  assert.match(text, /^Занято: нет; всё время свободно\. Свободно с 14:10\. Дай один новый вариант/)
+})
+
+test('the second wave carries the free moment to the provider', async () => {
+  const window = slot()
+  const from = Date.parse(window.from)
+  const client = clientOf([
+    calendarAnswer(window, ['Да, давай.']),
+    JSON.stringify({ replies: ['Тогда после 13:20.'] }),
+  ])
+  const s = setup({
+    messages: [message(1, 'Встретимся завтра?')],
+    client,
+    google: {
+      connected: () => true,
+      busyWeek: async () => ({
+        intervals: [
+          { from, to: from + 80 * 60_000 },
+          // A 10-minute gap before this block is not a slot: the answer must be
+          // the end of the block, not the gap.
+          { from: from + 90 * 60_000, to: from + 200 * 60_000 },
+        ],
+        almostFull: false,
+      }),
+      eventsWithin: async () => [],
+    },
+  })
+  try {
+    await s.service.replies(TOKEN, 'user:1', '1')
+    await s.service.calendarReplies(TOKEN, 'user:1', '1')
+    const turn = client.calls[1].messages.at(-1).content
+    // The exact moment is a unit-test fact; here the wiring is what matters:
+    // the free line went into the provider turn and it is not the 10-min gap.
+    assert.match(turn, /Свободно с (\d{2}\.\d{2} )?\d{2}:\d{2}\./)
+    const free = freeFrom(
+      {
+        intervals: [
+          { from, to: from + 80 * 60_000 },
+          { from: from + 90 * 60_000, to: from + 200 * 60_000 },
+        ],
+        almostFull: false,
+      },
+      Date.parse(window.to),
+      from + 6 * 24 * 3600_000,
+    )
+    assert.equal(free, from + 200 * 60_000)
+  } finally {
+    s.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// A window past the cached week used to kill the second call. It is now asked
+// for by day (within 60 days); the weekly cache stays the default path.
+// ---------------------------------------------------------------------------
+
+const DAY = 24 * 60 * 60_000
+
+/** 00:00 MSK of the window's day: the point freeBusy range starts here. */
+function mskDayStart(ms) {
+  const date = new Date(ms + 3 * 3600_000).toISOString().slice(0, 10)
+  return Date.parse(`${date}T00:00:00+03:00`)
+}
+
+function outOfWeekWindow(daysAhead = 10) {
+  const from = Date.now() + daysAhead * DAY
+  return { from: new Date(from).toISOString(), to: new Date(from + 3600_000).toISOString() }
+}
+
+test('a window past the week asks Google for that day and gets busy data', async () => {
+  const window = outOfWeekWindow(10)
+  const from = Date.parse(window.from)
+  const dayCalls = []
+  const client = clientOf([
+    calendarAnswer(window, ['Да, давай.']),
+    JSON.stringify({ replies: ['Тогда в 15:35.'] }),
+  ])
+  const s = setup({
+    messages: [message(1, 'Встретимся в следующий понедельник?')],
+    client,
+    google: {
+      connected: () => true,
+      busyWeek: async () => ({ intervals: [], almostFull: false }),
+      busyRange: async (sessionId, fromMs, toMs) => {
+        dayCalls.push([sessionId, fromMs, toMs])
+        return { intervals: [{ from, to: from + 3600_000 }], almostFull: false }
+      },
+      eventsWithin: async () => [],
+    },
+  })
+  try {
+    await s.service.replies(TOKEN, 'user:1', '1')
+    assert.deepEqual(await s.service.calendarReplies(TOKEN, 'user:1', '1'), {
+      replies: ['Тогда в 15:35.'],
+    })
+    // One request, for the whole day of the window: 00:00 MSK … next midnight.
+    assert.equal(dayCalls.length, 1)
+    const start = mskDayStart(from)
+    assert.deepEqual(dayCalls[0], [ 's1', start, start + DAY])
+    // And that busy time is what the provider sees.
+    const turn = client.calls[1].messages.at(-1).content
+    assert.match(turn, /^Занято: \d{2}\.\d{2} \d{2}:\d{2}–\d{2}:\d{2}; остальное свободно\./)
+  } finally {
+    s.close()
+  }
+})
+
+test('a window further than 60 days is null and asks nothing', async () => {
+  const window = outOfWeekWindow(61)
+  const dayCalls = []
+  const client = clientOf([calendarAnswer(window, ['Да, давай.'])])
+  const s = setup({
+    messages: [message(1, 'Встретимся через два месяца?')],
+    client,
+    google: {
+      connected: () => true,
+      busyWeek: async () => ({ intervals: [], almostFull: false }),
+      busyRange: async () => {
+        dayCalls.push(1)
+        return { intervals: [], almostFull: false }
+      },
+      eventsWithin: async () => [],
+    },
+  })
+  try {
+    await s.service.replies(TOKEN, 'user:1', '1')
+    assert.deepEqual(await s.service.calendarReplies(TOKEN, 'user:1', '1'), { replies: [] })
+    assert.equal(client.calls.length, 1)
+    assert.equal(dayCalls.length, 0)
+  } finally {
+    s.close()
+  }
+})
+
+test('a refused day query falls back to the weekly busy, not to silence', async () => {
+  const window = outOfWeekWindow(10)
+  const client = clientOf([
+    calendarAnswer(window, ['Да, давай.']),
+    JSON.stringify({ replies: ['Уточню.'] }),
+  ])
+  const s = setup({
+    messages: [message(1, 'Встретимся в следующий понедельник?')],
+    client,
+    google: {
+      connected: () => true,
+      busyWeek: async () => ({
+        intervals: [{ from: Date.now() + DAY, to: Date.now() + DAY + 3600_000 }],
+        almostFull: false,
+      }),
+      busyRange: async () => null,
+      eventsWithin: async () => [],
+    },
+  })
+  try {
+    await s.service.replies(TOKEN, 'user:1', '1')
+    assert.deepEqual(await s.service.calendarReplies(TOKEN, 'user:1', '1'), {
+      replies: ['Уточню.'],
+    })
+    const turn = client.calls[1].messages.at(-1).content
+    // The old busy/free text: the week says nothing about that day, and the
+    // free line cannot be invented either.
+    assert.match(turn, /^Занято: нет; всё время свободно\./)
+    assert.match(turn, /Свободного времени на неделе нет\./)
+  } finally {
+    s.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// A voice reply has no first-wave window: the wearer's words are the only
+// source, and a model failure is `null`, never a screen error.
+// ---------------------------------------------------------------------------
+
+test('the voice window is the time from the words, within the same limits', async () => {
+  const from = new Date(Date.now() + 24 * 3600_000)
+  const to = new Date(from.getTime() + 3600_000)
+  const client = clientOf([JSON.stringify({ from: from.toISOString(), to: to.toISOString() })])
+  const s = setup({ client })
+  try {
+    const window = await s.service.window(TOKEN, 'user:1', '7', 'давай завтра в двенадцать')
+    assert.deepEqual(window, { from: from.toISOString(), to: to.toISOString() })
+    const [system, user] = client.calls[0].messages
+    assert.match(system.content, /"window": null/)
+    assert.match(system.content, /Сейчас /)
+    assert.match(user.content, /^В ответе пользователя: "давай завтра в двенадцать"\./)
+    assert.equal(client.calls[0].opts.timeoutMs, 6000)
+  } finally {
+    s.close()
+  }
+})
+
+test('a window that is not a future meeting is null, and so is a refusal', async () => {
+  const now = Date.now()
+  const at = (ms) => new Date(ms).toISOString()
+  const cases = [
+    JSON.stringify({ window: null }),
+    // in the past
+    JSON.stringify({ from: at(now - 3600_000), to: at(now + 3600_000) }),
+    // longer than four hours
+    JSON.stringify({ from: at(now + 3600_000), to: at(now + 6 * 3600_000) }),
+    // further than 60 days
+    JSON.stringify({ from: at(now + 62 * 24 * 3600_000), to: at(now + 62 * 24 * 3600_000 + 3600_000) }),
+    // ends before it starts
+    JSON.stringify({ from: at(now + 7200_000), to: at(now + 3600_000) }),
+    // not ISO at all
+    JSON.stringify({ from: 'завтра', to: 'после обеда' }),
+    'не json',
+    new LlmError('timeout'),
+  ]
+  for (const answer of cases) {
+    const client = clientOf([answer])
+    const s = setup({ client })
+    try {
+      assert.equal(await s.service.window(TOKEN, 'user:1', '7', 'я скажу позже'), null)
+    } finally {
+      s.close()
+    }
+  }
+})
+
+test('an empty transcript is null without a provider call', async () => {
+  const client = clientOf(['{"from":"x","to":"y"}'])
+  const s = setup({ client })
+  try {
+    assert.equal(await s.service.window(TOKEN, 'user:1', '7', '   '), null)
+    assert.equal(client.calls.length, 0)
+  } finally {
+    s.close()
+  }
 })

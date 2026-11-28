@@ -109,6 +109,16 @@ export type AppEvent =
    * named by `chatId#messageId`, so a late answer cannot land on another one.
    */
   | { type: 'eventResult'; chatId: string; messageId: string; ok: boolean }
+  /**
+   * The voice reply named a time (or did not): SENT gains the offer in place.
+   * Named like the send, so a late answer cannot land on another receipt.
+   */
+  | {
+      type: 'eventWindow'
+      chatId: string
+      messageId: string
+      window: { from: string; to: string } | null
+    }
   /** A transcript arrived for an incoming voice message of the feed. */
   | { type: 'incomingTranscript'; chatId: string; messageId: string; ok: boolean; text: string }
   | { type: 'tick'; now: number }
@@ -174,7 +184,6 @@ export type Screen =
   | {
       kind: 'eventConfirm'
       chatId: string
-      msgIndex: number
       messageId: string
       from: string
       to: string
@@ -183,7 +192,6 @@ export type Screen =
   | {
       kind: 'eventSending'
       chatId: string
-      msgIndex: number
       messageId: string
       from: string
       to: string
@@ -192,7 +200,6 @@ export type Screen =
   | {
       kind: 'eventResult'
       chatId: string
-      msgIndex: number
       messageId: string
       from: string
       to: string
@@ -228,16 +235,33 @@ export type Screen =
       reply: string
       /** `voice` sends the recording from HEARD as a voice note, no text. */
       mode: 'reply' | 'quick' | 'voice'
+      /**
+       * The recognized words of a voice note that came from HEARD: the meeting
+       * window may be read from them after the send, without asking whisper
+       * again for the same recording.
+       */
+      voiceText?: string
       startAt: number
     }
   | {
       kind: 'sent'
       chatId: string
+      /**
+       * The answered message: it anchors the receipt, and the meeting offer
+       * belongs to it. Always set for a reply, empty only for a quick reply.
+       */
+      messageId?: string
       reply: string
       at: string
       person?: string
       /** The receipt is for a voice note: the body is a word, not the text. */
       voice?: boolean
+      /**
+       * A meeting the reply can schedule (v0.8.3): the first wave's window, or
+       * the one the voice reply named. The meet is offered here, after sending,
+       * and only a second tap writes to the calendar.
+       */
+      window?: { from: string; to: string }
     }
   | {
       kind: 'offline'
@@ -248,6 +272,8 @@ export type Screen =
       reply: string
       /** A failed voice note retries the same recording, not an empty text. */
       mode: 'reply' | 'voice'
+      /** The recognized words travel with the attempt (see `sending`). */
+      voiceText?: string
     }
   | {
       kind: 'listening'

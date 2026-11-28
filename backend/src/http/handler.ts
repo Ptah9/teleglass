@@ -250,6 +250,18 @@ async function dispatch(
       return json(200, await deps.llm.calendarReplies(token, chatId, messageId))
     }
 
+    case 'POST /llm/window': {
+      // The wearer's own words, recognized by whisper: the route answers the
+      // window or `null`, never an error the glasses would have to show.
+      if (!token) throw new ContractError('unknown', 401)
+      const body = parseJson(request.body)
+      const chatId = requireString(body, 'chatId')
+      const messageId = requireString(body, 'messageId')
+      if (chatId.length > 96 || messageId.length > 32) throw new ContractError('unknown')
+      const text = requireText(body, 'text')
+      return json(200, await deps.llm.window(token, chatId, messageId, text))
+    }
+
     case 'POST /google/event': {
       // The window comes from the first LLM answer, not from the option text:
       // a missing or unparseable `from`/`to` is a client bug (400), never a

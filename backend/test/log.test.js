@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { Logger, describeError, errorTag, maskPhone } from '../dist/log.js'
+import { Logger, describeError, errorTag, isInvisible, maskPhone, stripControl } from '../dist/log.js'
 
 function capture(level = 'debug') {
   const lines = []
@@ -83,4 +83,16 @@ test('errorTag shows an RPC code, never a body', () => {
   assert.equal(errorTag(new TypeError('boom')), 'TypeError')
   assert.equal(errorTag({ errorMessage: 'bad message with spaces' }), 'UnknownError')
   assert.equal(errorTag('x'), 'UnknownError')
+})
+
+test('stripControl removes invisible formatting, not only ASCII controls', () => {
+  assert.equal(stripControl('Ptah ("\u2067;("'), 'Ptah (" ;("')
+  assert.equal(stripControl('a\u200bb\u202ec'), 'a b c')
+  assert.equal(stripControl('soft\u00adhyphen'), 'soft hyphen')
+  assert.equal(stripControl('one\ntwo'), 'one two')
+  // Ordinary Cyrillic and punctuation must survive untouched.
+  assert.equal(stripControl('Привет, как дела? — норм!'), 'Привет, как дела? — норм!')
+  assert.equal(isInvisible(0x2067), true)
+  assert.equal(isInvisible(0x41), false)
+  assert.equal(isInvisible(0x0444), false)
 })

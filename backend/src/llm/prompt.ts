@@ -59,16 +59,31 @@ export function buildSystem(
     TONE_LINE[tone],
     summary,
     'replies — один или два разных варианта ответа, каждый не более 120 знаков, без нумерации и без кавычек.',
+    // The options are what the person sends right now. «Сейчас гляну календарь»
+    // made the glasses useless on a time question: the first wave has no calendar
+    // data, so that option promised a second answer nobody waits for.
+    'Варианты — готовые ответы, которые человек отправит сразу. Не пиши «сейчас гляну календарь», «проверю и вернусь», «уточню и напишу»: человек ждёт ответ, а не обещание.',
+    // Two ideas, not two phrasings: «давай в 12» and «давай в 12, я за» are the
+    // same reply twice and give the person nothing to choose between.
+    'Варианты должны различаться намерением: согласие, отказ, перенос на другое время, уточняющий вопрос. Две перефразировки одной мысли — ошибка.',
     // The window is not optional: without it the second wave never runs, and the
     // first options are left guessing about availability (measured 28.11: the
     // model answered «в 12 не могу» with no calendar data at all).
     'Если в переписке спрашивают про встречу, конкретное время или планы — calendar обязателен: верни окно, о котором спрашивают.',
     'calendar — ISO-время с часовым поясом +03:00, например {"from": "2026-11-30T12:00:00+03:00", "to": "2026-11-30T13:00:00+03:00"}; если времени не спрашивают — null.',
+    // Relative dates are the one place the model keeps slipping: on Sunday it
+    // read «следующий понедельник» as a week ahead (measured 29.11, it gave
+    // 07.12 for «привет давай в следующий понедельник в 12 встретимся?»), the
+    // window fell outside the week and the second wave never ran.
+    '«Завтра» — следующий день после сегодняшнего, «в понедельник» и «в следующий понедельник» — ближайший будущий понедельник, а не через неделю: если сегодня воскресенье, ближайший понедельник — завтра.',
+    'Дни недели и даты бери из строки «Сейчас … Завтра …» в конце этого сообщения, а не считай в уме.',
     'Не выдумывай факты: если в переписке нет ответа, варианты — уточняющий вопрос.',
     'Никаких ссылок, e-mail и телефонов, которых нет в переписке.',
-    // The rules below are what keep an answer from inventing free time: the
-    // first wave has no busy data, so «могу/не могу» there would be a guess.
-    'Без данных о занятости не утверждай, что можешь или не можешь, свободен или занят. Тогда варианты — «сейчас гляну календарь», «уточню и напишу».',
+    // The old rule told the model to answer «сейчас гляну календарь» instead of
+    // an opinion. That is the one answer a person cannot send: it moves the
+    // decision to a second message they never get. Now the first wave offers a
+    // yes and a no-with-another-time; the calendar wave only refines them.
+    'На просьбу о встрече один вариант — согласие («да, давай в понедельник в 12»), другой — отказ с другим временем («в 12 не смогу, давай в 15:35»). Это намерение человека, а не проверка календаря: занятость ты не видишь и не утверждаешь «свободен» или «занят».',
     'Упоминай занятость, только если в переписке спрашивают про время или встречу. В остальных ответах про календарь не говори.',
     'Если названной даты нет в данных — не утверждай, что свободен или занят; предложи уточнить.',
     'Если данных о занятости нет вовсе — не выдумывай свободное время.',
@@ -76,6 +91,9 @@ export function buildSystem(
     // only as much as a person would say out loud. Without a title the model
     // knows just busy/free and must not pretend otherwise.
     'Если в данных календаря есть название события, можешь коротко сказать, чем занят («у меня пара»), но не пересказывай чужие встречи без нужды; без названий — только «занято/свободно».',
+    // v0.8.3: the model has the busy block and one explicit free moment. Any
+    // other "alternative" it invents tends to land inside a busy hour.
+    'Не предлагай время внутри «Занято». Если предлагаешь альтернативу, бери только «Свободно с …».',
   ]
   if (now !== null) lines.push(now)
   return lines.join('\n')
@@ -155,24 +173,68 @@ const MSK_OFFSET_MS = 3 * 60 * 60_000
  * about a window.
  */
 export function nowLine(nowMs: number): string {
+  const DAY_MS = 24 * 60 * 60_000
   const now = new Date(nowMs + MSK_OFFSET_MS)
-  return `Сейчас ${WEEKDAYS[now.getUTCDay()]} ${dateOf(nowMs)}.${now.getUTCFullYear()} ${timeOf(nowMs)} MSK.`
+  const tomorrow = new Date(nowMs + MSK_OFFSET_MS + DAY_MS)
+  // "Завтра" is spelled out for the same reason the date is: the model reads
+  // both instead of counting, and on a Sunday it read «следующий понедельник»
+  // as a week ahead (measured 29.11: it answered 07.12 for a message asking
+  // for the next Monday).
+  return `Сейчас ${WEEKDAYS[now.getUTCDay()]} ${dateOf(nowMs)}.${now.getUTCFullYear()} ${timeOf(nowMs)} MSK. Завтра ${WEEKDAYS[tomorrow.getUTCDay()]} ${dateOf(nowMs + DAY_MS)}.`
+}
+
+/** Nobody plans a meeting shorter than this: a 14-minute gap is not free time. */
+export const FREE_MIN_MS = 15 * 60_000
+
+/**
+ * The first moment at or after `afterMs` from which the merged busy week leaves
+ * at least `FREE_MIN_MS` untouched, or `null` when the week has no such gap.
+ * The window may start inside a busy block: then the answer is that block's end.
+ */
+export function freeFrom(busy: BusyView, afterMs: number, untilMs: number): number | null {
+  let candidate = afterMs
+  if (candidate >= untilMs) return null
+  const intervals = [...busy.intervals].sort((a, b) => a.from - b.from)
+  for (const interval of intervals) {
+    if (interval.to <= candidate) continue
+    // A gap before this interval is a candidate only if it is long enough; the
+    // week end cuts it, so a gap that runs past the week is measured up to it.
+    const gapEnd = Math.min(interval.from, untilMs)
+    if (gapEnd - candidate >= FREE_MIN_MS) return candidate
+    if (interval.from >= untilMs) return null
+    candidate = Math.max(candidate, interval.to)
+    if (candidate >= untilMs) return null
+  }
+  return untilMs - candidate >= FREE_MIN_MS ? candidate : null
 }
 
 /**
- * The second user turn: what fills the window the model asked about, then the
- * request for exactly one more option. With titles the model can say *why* the
- * time is busy; without them (no events, or Google did not answer) the block is
- * the same busy/free line as before.
+ * The second user turn: what fills the window the model asked about, where the
+ * nearest free time starts, then the request for one option that the first set
+ * does not have. The first options stay on screen — only the new one is added,
+ * on top — so a yes or a no never vanishes under the finger. `[]` means the
+ * busy data adds nothing: «свободно» around the window is no news.
  */
 export function calendarUserMessage(
   busy: BusyView,
   events: readonly EventView[],
   fromMs: number,
   toMs: number,
+  freeFromMs: number | null,
 ): string {
-  const line = events.length > 0 ? eventsLine(busy, events) : busyLine(busy, fromMs, toMs)
-  return `${line} Дай ещё один вариант, который использует это время. Если время ничего не меняет — верни {"replies": []}.`
+  const tail = ` ${freeLine(fromMs, freeFromMs)}`
+  const budget = Math.max(1, CALENDAR_DATA_CHARS - tail.length)
+  const line = events.length > 0 ? eventsLine(busy, events, budget) : busyLine(busy, fromMs, toMs)
+  return `${line}${tail} Дай один новый вариант с учётом занятости, которого нет в первом наборе. Если занятость ничего не меняет — верни {"replies": []}.`
+}
+
+/** «Свободно с 14:10.» — with the date when the week's next gap is another day. */
+function freeLine(fromMs: number, freeFromMs: number | null): string {
+  if (freeFromMs === null) return 'Свободного времени на неделе нет.'
+  const time = timeOf(freeFromMs)
+  return dateOf(fromMs) === dateOf(freeFromMs)
+    ? `Свободно с ${time}.`
+    : `Свободно с ${dateOf(freeFromMs)} ${time}.`
 }
 
 function busyLine(busy: BusyView, fromMs: number, toMs: number): string {
@@ -188,20 +250,20 @@ function busyLine(busy: BusyView, fromMs: number, toMs: number): string {
  * are dropped from the end once the block would pass its budget: a truncated
  * list is honest, a cut word in a title is not.
  */
-function eventsLine(busy: BusyView, events: readonly EventView[]): string {
+function eventsLine(busy: BusyView, events: readonly EventView[], max: number): string {
+  const rest = busy.almostFull ? '' : ' Остальное свободно.'
   const shown: string[] = []
   for (const event of events) {
     const part = formatEvent(event)
-    const candidate = shown.length === 0 ? part : `${shown.join('; ')}; ${part}`
-    if (candidate.length > CALENDAR_DATA_CHARS) {
-      if (shown.length === 0) shown.push(cutWords(part, CALENDAR_DATA_CHARS))
+    const candidate = `В это время: ${[...shown, part].join('; ')}.${rest}`
+    if (candidate.length > max) {
+      if (shown.length === 0) shown.push(cutWords(part, Math.max(1, max - 'В это время: .'.length - rest.length)))
       break
     }
     shown.push(part)
   }
   // "Остальное свободно" is only true when freeBusy did not call the week
   // almost full: in that case the rest of the window is unknown, not free.
-  const rest = busy.almostFull ? '' : ' Остальное свободно.'
   return `В это время: ${shown.join('; ')}.${rest}`
 }
 

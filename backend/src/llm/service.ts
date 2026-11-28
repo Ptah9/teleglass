@@ -42,6 +42,7 @@ import {
   contextWindow,
   nowLine,
   calendarUserMessage,
+  freeFrom,
   type BusyView,
   type Tone,
 } from './prompt.js'
@@ -57,9 +58,19 @@ import {
 export const LLM_BUDGET_MS = 8_000
 /** The calendar-aware second call: shorter, its loss is not fatal. */
 export const CALENDAR_BUDGET_MS = 6_000
+/** The voice window call: one short answer, same budget as the calendar wave. */
+const WINDOW_BUDGET_MS = 6_000
+/** The model sees the answer once; a transcript is short anyway. */
+const WINDOW_TEXT_CHARS = 600
+/** A meeting the assistant may schedule from a voice reply. */
+const MAX_WINDOW_MS = 4 * 60 * 60_000
+const MAX_WINDOW_AHEAD_MS = 60 * 24 * 60 * 60_000
 export const CACHE_TTL_MS = 24 * 60 * 60 * 1000
 /** A slow Google must not hold the first options hostage. */
 const BUSY_WAIT_MS = 4_000
+/** A window further than this is outside both the week and the day query. */
+const OUT_OF_WEEK_MAX_MS = 60 * 24 * 60 * 60_000
+const DAY_MS = 24 * 60 * 60_000
 const CONTEXT_FETCH = 30
 const SUMMARY_CHARS = 90
 const REPLY_CHARS = 120
@@ -82,6 +93,12 @@ const MODEL_LABELS: Record<string, string> = {
   'gpt-4.1-mini': 'GPT-4.1 mini',
 }
 
+/** A meeting window the model read from the wearer's own words (v0.8.3). */
+export interface MeetingWindow {
+  from: string
+  to: string
+}
+
 export interface LlmApi {
   /** Real `/health.llm`: `off` without a key, `error` after a refusal. */
   status(): Health['llm']
@@ -89,6 +106,16 @@ export interface LlmApi {
   replies(token: string | null, chatId: string, messageId: string): Promise<LlmReply>
   /** The calendar-aware wave: zero or one option, never an error on screen. */
   calendarReplies(token: string | null, chatId: string, messageId: string): Promise<CalendarReplies>
+  /**
+   * The time a voice reply named, or `null`. Best effort by design: a provider
+   * failure is `null`, never an error on the glasses.
+   */
+  window(
+    token: string | null,
+    chatId: string,
+    messageId: string,
+    text: string,
+  ): Promise<MeetingWindow | null>
 }
 
 export interface LlmServiceDeps {
@@ -98,7 +125,7 @@ export interface LlmServiceDeps {
   /** Only `messages` and `unreadCount` are used: the LLM cannot reach Telegram. */
   auth: Pick<AuthService, 'messages' | 'unreadCount'>
   /** Busy intervals for the prompt; absent in tests that do not need them. */
-  google?: Pick<GoogleApi, 'connected' | 'busyWeek' | 'eventsWithin'>
+  google?: Pick<GoogleApi, 'connected' | 'busyWeek' | 'busyRange' | 'eventsWithin'>
   /** Tests inject a fake provider; production builds one from `.env`. */
   client?: LlmClient
 }
@@ -117,7 +144,10 @@ export class LlmService implements LlmApi {
   private readonly db: Db
   private readonly log: Logger
   private readonly auth: Pick<AuthService, 'messages' | 'unreadCount'>
-  private readonly google: Pick<GoogleApi, 'connected' | 'busyWeek' | 'eventsWithin'> | null
+  private readonly google: Pick<
+    GoogleApi,
+    'connected' | 'busyWeek' | 'busyRange' | 'eventsWithin'
+  > | null
   private readonly injected: LlmClient | null
   /** Last provider verdict; `null` = no refusal since the process started. */
   private lastFailure: string | null = null
@@ -175,6 +205,28 @@ export class LlmService implements LlmApi {
     const release = this.admit(sessionId, chatId, started)
     try {
       return await this.calendarWave(token, sessionId, chatId, messageId, started)
+    } finally {
+      release()
+    }
+  }
+
+  /**
+   * A voice note has no window from the first wave: the wearer's own words are
+   * the only place it can come from. One short call, one window or none; any
+   * failure is `null`, and the screen keeps its plain receipt.
+   */
+  async window(
+    token: string | null,
+    chatId: string,
+    messageId: string,
+    text: string,
+  ): Promise<MeetingWindow | null> {
+    const started = Date.now()
+    const sessionId = this.sessionIdOf(token)
+    if (!sessionId) throw new ContractError('unknown', 401)
+    const release = this.admit(sessionId, chatId, started)
+    try {
+      return await this.windowFromText(sessionId, text, started)
     } finally {
       release()
     }
@@ -278,24 +330,37 @@ export class LlmService implements LlmApi {
     const from = Date.parse(claim.calendar.from)
     const to = Date.parse(claim.calendar.to)
     if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) return empty
-    // Outside the week the freeBusy window covers there is no data, and "no
-    // data" is not "free": the first options stay, no guess is added.
-    if (!insideWeek(started, from, to)) return empty
+    // Outside the week the freeBusy cache covers there used to be no data at
+    // all, and the second call died with the options the first one gave. A
+    // near enough window is asked for by day instead; the weekly cache stays
+    // the default path.
+    const inWeek = insideWeek(started, from, to)
+    if (!inWeek && (from <= started || from - started > OUT_OF_WEEK_MAX_MS)) {
+      // A past window or one further than the horizon: "no data" is not "free".
+      return empty
+    }
+    const range = inWeek ? weekBoundsOf(started) : dayBoundsOf(from)
 
-    // The week (cached) and the titles of that one window travel together.
-    // Both are best effort: without the week there is no data at all, without
-    // the titles the block is the old busy/free line.
-    const [week, events] = await Promise.all([
+    // The busy data and the titles of that one window travel together. Both are
+    // best effort: without busy there is nothing to say, without the titles the
+    // block is the old busy/free line. The week is asked in parallel even for a
+    // day window, so a failed day query falls back without a second round trip.
+    const [week, day, events] = await Promise.all([
       this.busyWithin(sessionId),
+      inWeek ? null : this.busyForDay(sessionId, range.start, range.end),
       this.windowEvents(sessionId, from, to),
     ])
-    if (week === null) return empty
+    const busy: BusyView | null = inWeek ? week : (day ?? week)
+    if (busy === null) return empty
 
-    const busy: BusyView = week
+    // A failed day query leaves the weekly busy, which says nothing about that
+    // day: then there is no free moment to offer either, or the model would
+    // fill the gap with an invented hour.
+    const freeFromMs = !inWeek && day === null ? null : freeFrom(busy, to, range.end)
     const messages: ChatMessage[] = [
       ...claim.prompt,
       { role: 'assistant', content: claim.raw },
-      { role: 'user', content: calendarUserMessage(busy, events ?? [], from, to) },
+      { role: 'user', content: calendarUserMessage(busy, events ?? [], from, to, freeFromMs) },
     ]
 
     const client = this.injected ?? createOpenAiClient(this.baseUrl(), apiKey)
@@ -332,6 +397,61 @@ export class LlmService implements LlmApi {
       calendar: true,
     })
     return { replies: fresh.slice(0, 1) }
+  }
+
+  // ---- window from the wearer's words -------------------------------------
+
+  /**
+   * One short call for a voice reply: the text the person actually said is the
+   * only source of a window there. Any failure is `null` — the receipt on the
+   * glasses simply has no suggestion.
+   */
+  private async windowFromText(
+    sessionId: string,
+    text: string,
+    started: number,
+  ): Promise<MeetingWindow | null> {
+    if (!this.configured()) return null
+    const apiKey = this.resolveKey()
+    if (apiKey === null) return null
+    const said = oneLine(text).slice(0, WINDOW_TEXT_CHARS)
+    if (said.length === 0) return null
+
+    const model = this.modelOf(this.db.getSettings(sessionId)?.llm_model)
+    const messages: ChatMessage[] = [
+      { role: 'system', content: windowSystem(nowLine(started)) },
+      {
+        role: 'user',
+        content: `В ответе пользователя: "${said}". Есть ли в нём дата и время встречи? Верни {"from": "ISO", "to": "ISO"} или {"window": null}.`,
+      },
+    ]
+
+    const client = this.injected ?? createOpenAiClient(this.baseUrl(), apiKey)
+    let completion: LlmCompletion
+    try {
+      completion = await client.complete(messages, {
+        model,
+        timeoutMs: WINDOW_BUDGET_MS,
+      })
+    } catch (err) {
+      const reason = err instanceof LlmError ? err.reason : 'network'
+      this.log.warn('llm.failed', { model, reason, phase: 'window', ms: Date.now() - started })
+      return null
+    }
+
+    const parsed = parseWindowAnswer(completion.content, started)
+    if (parsed === undefined) {
+      this.log.warn('llm.badjson', { model, phase: 'window', ms: Date.now() - started })
+      return null
+    }
+    this.lastFailure = null
+    this.log.info('llm.ok', {
+      model,
+      phase: 'window',
+      ms: Date.now() - started,
+      window: parsed !== null,
+    })
+    return parsed
   }
 
   // ---- prompt and context -------------------------------------------------
@@ -408,6 +528,27 @@ export class LlmService implements LlmApi {
     if (this.google === null || !this.google.connected(sessionId)) return null
     const raced = await raceTimeout(this.google.busyWeek(sessionId), BUSY_WAIT_MS)
     return raced.timedOut ? null : raced.value
+  }
+
+  /**
+   * One day of busy time for a window past the cached week. The 4 s limit is
+   * the same as the week's: a slow Google costs the data, not the second call.
+   */
+  private async busyForDay(
+    sessionId: string,
+    fromMs: number,
+    toMs: number,
+  ): Promise<BusyView | null> {
+    if (this.google === null || !this.google.connected(sessionId)) return null
+    try {
+      const raced = await raceTimeout(
+        this.google.busyRange(sessionId, fromMs, toMs),
+        BUSY_WAIT_MS,
+      )
+      return raced.timedOut ? null : raced.value
+    } catch {
+      return null
+    }
   }
 
   /**
@@ -590,7 +731,7 @@ export function parseCalendarAnswer(content: string): string[] | null {
     return null
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
-  return cleanReplies((parsed as { replies?: unknown }).replies, 0, 1)
+  return cleanReplies((parsed as { replies?: unknown }).replies, 0, 2)
 }
 
 function cleanReplies(value: unknown, min: number, max: number): string[] | null {
@@ -624,6 +765,47 @@ function stripFence(content: string): string {
     .trim()
 }
 
+/**
+ * The voice window answer. `undefined` means the provider did not answer json
+ * at all; `null` is the honest "no date and time in those words".
+ */
+function parseWindowAnswer(
+  content: string,
+  nowMs: number,
+): MeetingWindow | null | undefined {
+  const raw = stripFence(content)
+  if (raw.length === 0) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return undefined
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const body = parsed as { from?: unknown; to?: unknown; window?: unknown }
+  if (body.window === null) return null
+  if (typeof body.from !== 'string' || typeof body.to !== 'string') return null
+  const from = Date.parse(body.from)
+  const to = Date.parse(body.to)
+  if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) return null
+  if (from <= nowMs) return null
+  if (to - from > MAX_WINDOW_MS) return null
+  if (from - nowMs > MAX_WINDOW_AHEAD_MS) return null
+  return { from: new Date(from).toISOString(), to: new Date(to).toISOString() }
+}
+
+/** The short system prompt of the voice window call: one fact, one json. */
+function windowSystem(now: string | null): string {
+  const lines = [
+    'Ты извлекаешь время встречи из ответа человека. Верни только json по схеме.',
+    'Схема: {"from": "ISO", "to": "ISO"} | {"window": null}',
+    'Нужны и дата, и время: только день или только час — {"window": null}.',
+    'Окно — с часовым поясом +03:00, не длиннее 4 часов, например {"from": "2026-11-30T12:00:00+03:00", "to": "2026-11-30T13:00:00+03:00"}.',
+  ]
+  if (now !== null) lines.push(now)
+  return lines.join('\n')
+}
+
 /** Dedupe across the two waves: case, spacing and trailing punctuation. */
 export function normalizeReply(text: string): string {
   return text
@@ -634,10 +816,25 @@ export function normalizeReply(text: string): string {
 }
 
 /** Today 00:00 MSK … +7 days, the same window `freeBusy` is cached for. */
+function weekBoundsOf(nowMs: number): { start: number; end: number } {
+  const start = mskDayStart(nowMs)
+  return { start, end: start + 7 * DAY_MS }
+}
+
+/** 00:00 MSK of the window's own day … the next midnight. */
+function dayBoundsOf(ms: number): { start: number; end: number } {
+  const start = mskDayStart(ms)
+  return { start, end: start + DAY_MS }
+}
+
+/** Moscow is UTC+3 all year, so the day boundary is a fixed offset. */
+function mskDayStart(ms: number): number {
+  const mskDate = new Date(ms + MSK_OFFSET_MS).toISOString().slice(0, 10)
+  return new Date(`${mskDate}T00:00:00+03:00`).getTime()
+}
+
 function insideWeek(nowMs: number, fromMs: number, toMs: number): boolean {
-  const mskDate = new Date(nowMs + MSK_OFFSET_MS).toISOString().slice(0, 10)
-  const start = new Date(`${mskDate}T00:00:00+03:00`).getTime()
-  const end = start + 7 * 24 * 60 * 60_000
+  const { start, end } = weekBoundsOf(nowMs)
   return fromMs >= start && toMs <= end
 }
 

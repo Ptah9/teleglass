@@ -151,12 +151,34 @@ function sanitizeText(value: string): string {
   return flat.length > 200 ? `${flat.slice(0, 200)}…` : flat
 }
 
-/** Replaces control characters with spaces, without a control-character regex. */
+/**
+ * Characters that must never reach a screen, a log or a prompt: C0/C1 controls,
+ * the soft hyphen, zero-width characters and the bidi overrides.
+ *
+ * The bidi ones are not cosmetic. A Telegram display name of `Ptah ("⁧;("`
+ * rendered on the glasses as `(";")` (measured 29.11.2026) because U+2067
+ * reverses what follows it, and the same trick can make a quoted message read
+ * differently from what was actually sent.
+ */
+export function isInvisible(code: number): boolean {
+  return (
+    code < 0x20 ||
+    (code >= 0x7f && code <= 0x9f) ||
+    code === 0xad ||
+    (code >= 0x200b && code <= 0x200f) ||
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2060 && code <= 0x2064) ||
+    (code >= 0x2066 && code <= 0x2069) ||
+    code === 0xfeff
+  )
+}
+
+/** Replaces control and invisible formatting characters with spaces. */
 export function stripControl(value: string): string {
   let out = ''
   for (const char of value) {
     const code = char.codePointAt(0) ?? 0
-    out += code < 0x20 || code === 0x7f ? ' ' : char
+    out += isInvisible(code) ? ' ' : char
   }
   return out
 }

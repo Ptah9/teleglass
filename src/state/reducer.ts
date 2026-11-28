@@ -226,6 +226,8 @@ export function reduce(s: AppState, e: AppEvent): AppState {
       return onHeardResult(s, e)
     case 'eventResult':
       return onEventResultEvent(s, e)
+    case 'eventWindow':
+      return onEventWindow(s, e)
     case 'incomingTranscript':
       return onIncomingTranscript(s, e)
     case 'tick':
@@ -256,7 +258,7 @@ function onGesture(s: AppState, g: Gesture): AppState {
       // Waiting for Telegram's answer, no gestures (ux-flow: footer without actions).
       return s
     case 'sent':
-      return g === 'click' || g === 'doubleClick' ? chatsScreen(s) : s
+      return onSent(s, g)
     case 'offline':
       return onOffline(s, g)
     case 'listening':
@@ -418,8 +420,14 @@ function remapScreen(s: AppState, next: MockChat[]): Screen | null {
   if (!chat) return null
 
   // These screens do not point at one message, or point at the chat only:
-  // keeping them is safe as long as the chat still exists.
-  if (screen.kind === 'quickConfirm' || screen.kind === 'chatEmpty') {
+  // keeping them is safe as long as the chat still exists. The meeting
+  // confirmation names its message by id, not by position, so a shifted unread
+  // list cannot move it.
+  if (
+    screen.kind === 'quickConfirm' ||
+    screen.kind === 'chatEmpty' ||
+    screen.kind === 'eventConfirm'
+  ) {
     return screen
   }
 
@@ -673,18 +681,17 @@ function listeningAt(
 }
 
 /**
- * What one row of REPLIES does. v0.8 order: dictate a text reply, record a voice
- * note, the options as they arrive (with a disabled "thinking" row while the
- * first wave is on its way), the meeting (only when the first answer named a
- * usable window), then "just read" at the bottom. One source for the view
- * builder, the reducer and the page's read mark.
+ * What one row of REPLIES does. v0.8.3 order: dictate a text reply, record a
+ * voice note, the options as they arrive (with a disabled "thinking" row while
+ * the first wave is on its way), then "just read" at the bottom. The meeting is
+ * offered on SENT after the send, not here. One source for the view builder,
+ * the reducer and the page's read mark.
  */
 export type ReplyAction =
   | { kind: 'option'; reply: string }
   | { kind: 'sayText' }
   | { kind: 'sayVoice' }
   | { kind: 'thinking' }
-  | { kind: 'createEvent' }
   | { kind: 'read' }
 
 /** Longer than this is not a meeting the assistant can schedule from a reply. */
@@ -701,29 +708,26 @@ export function eventWindowOf(
 ): { from: string; to: string } | null {
   const window = message.calendar
   if (!window) return null
-  const from = Date.parse(window.from)
-  const to = Date.parse(window.to)
-  if (!Number.isFinite(from) || !Number.isFinite(to)) return null
-  if (from <= now || to <= from) return null
-  if (to - from > EVENT_MAX_MS) return null
-  return window
+  return windowOk(window.from, window.to, now) ? window : null
 }
 
-export function replyItemCount(message: MockMessage, now = Date.now()): number {
-  return (
-    2 +
-    message.replies.length +
-    (message.repliesPending ? 1 : 0) +
-    (eventWindowOf(message, now) ? 1 : 0) +
-    1
-  )
+/**
+ * The one rule for a meeting window, wherever it came from: the first wave or
+ * the voice reply. A broken or stale window is not shown at all.
+ */
+function windowOk(fromIso: string, toIso: string, now: number): boolean {
+  const from = Date.parse(fromIso)
+  const to = Date.parse(toIso)
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return false
+  if (from <= now || to <= from) return false
+  return to - from <= EVENT_MAX_MS
 }
 
-export function replyActionOf(
-  message: MockMessage,
-  index: number,
-  now = Date.now(),
-): ReplyAction | null {
+export function replyItemCount(message: MockMessage): number {
+  return 2 + message.replies.length + (message.repliesPending ? 1 : 0) + 1
+}
+
+export function replyActionOf(message: MockMessage, index: number): ReplyAction | null {
   if (index === 0) return { kind: 'sayText' }
   if (index === 1) return { kind: 'sayVoice' }
   let rest = index - 2
@@ -735,10 +739,6 @@ export function replyActionOf(
   rest -= message.replies.length
   if (message.repliesPending) {
     if (rest === 0) return { kind: 'thinking' }
-    rest -= 1
-  }
-  if (eventWindowOf(message, now)) {
-    if (rest === 0) return { kind: 'createEvent' }
     rest -= 1
   }
   if (rest === 0) return { kind: 'read' }
@@ -786,6 +786,26 @@ function onReplies(s: AppState, g: Gesture): AppState {
   }
 }
 
+/** The receipt: a tap opens the meeting offer when it has one, otherwise leaves. */
+function onSent(s: AppState, g: Gesture): AppState {
+  const scr = s.screen
+  if (scr.kind !== 'sent') return s
+  if (g === 'doubleClick') return chatsScreen(s)
+  if (g !== 'click') return s
+  // No window (or no anchor to name the attempt): the receipt behaves as before.
+  if (!scr.window || !scr.messageId) return chatsScreen(s)
+  return {
+    ...s,
+    screen: {
+      kind: 'eventConfirm',
+      chatId: scr.chatId,
+      messageId: scr.messageId,
+      from: scr.window.from,
+      to: scr.window.to,
+    },
+  }
+}
+
 /** The meeting confirmation: a tap creates, a double tap goes back untouched. */
 function onEventConfirm(s: AppState, g: Gesture): AppState {
   const scr = s.screen
@@ -796,14 +816,13 @@ function onEventConfirm(s: AppState, g: Gesture): AppState {
       screen: {
         kind: 'eventSending',
         chatId: scr.chatId,
-        msgIndex: scr.msgIndex,
         messageId: scr.messageId,
         from: scr.from,
         to: scr.to,
       },
     }
   }
-  if (g === 'doubleClick') return backToReplies(s, scr.chatId, scr.msgIndex)
+  if (g === 'doubleClick') return chatsScreen(s)
   return s
 }
 
@@ -818,28 +837,14 @@ function onEventResultScreen(s: AppState, g: Gesture): AppState {
       screen: {
         kind: 'eventSending',
         chatId: scr.chatId,
-        msgIndex: scr.msgIndex,
         messageId: scr.messageId,
         from: scr.from,
         to: scr.to,
       },
     }
   }
-  if (g === 'doubleClick') return backToReplies(s, scr.chatId, scr.msgIndex)
+  if (g === 'doubleClick') return chatsScreen(s)
   return s
-}
-
-/**
- * REPLIES with the meeting row under the highlight: the row is second to last,
- * and a window that went out of range while the screen was open must not leave
- * the highlight past the end.
- */
-function backToReplies(s: AppState, chatId: string, msgIndex: number): AppState {
-  const chat = chatById(s, chatId)
-  const msg = chat ? unreadMsgs(chat, s.read)[msgIndex] : undefined
-  if (!msg) return chatsScreen(s)
-  const count = replyItemCount(msg)
-  return { ...s, screen: { kind: 'replies', chatId, msgIndex, sel: Math.max(0, count - 2) } }
 }
 
 function onEventResultEvent(
@@ -852,6 +857,21 @@ function onEventResultEvent(
     return s
   }
   return { ...s, screen: { ...scr, kind: 'eventResult', ok: e.ok } }
+}
+
+/**
+ * The voice reply named a time: the receipt gains the offer in place. The
+ * receipt is named by its message, so an answer for an older send cannot land
+ * on the one on screen.
+ */
+function onEventWindow(s: AppState, e: Extract<AppEvent, { type: 'eventWindow' }>): AppState {
+  const scr = s.screen
+  if (scr.kind !== 'sent' || scr.chatId !== e.chatId) return s
+  if (scr.messageId !== e.messageId) return s
+  if (e.window === null) return s
+  // The same rule as the first wave: a broken or stale window is no offer.
+  if (!windowOk(e.window.from, e.window.to, Date.now())) return s
+  return { ...s, screen: { ...scr, window: e.window } }
 }
 
 /**
@@ -903,12 +923,20 @@ function onLlmReplies(
   return { ...next, screen: { ...scr, sel: Math.min(scr.sel, n - 1) } }
 }
 
-/** The calendar-aware wave appends one option before "just read". */
+/**
+ * The calendar-aware wave adds its option on top of the ones written without
+ * the calendar. Nothing is removed: a yes or a no is the person's intent, not
+ * a claim about a free hour, and an option that disappears under the finger
+ * costs more than an imperfect first guess. The precise option goes first
+ * because it is the one that uses the busy data.
+ */
 function onLlmCalendarReplies(
   s: AppState,
   e: Extract<AppEvent, { type: 'llmCalendarReplies' }>,
 ): AppState {
   const key = `${e.chatId}#${e.messageId}`
+  const incoming = e.replies.filter((reply) => reply.trim().length > 0)
+  if (incoming.length === 0) return s
   let touched = false
   const chats = s.chats.map((chat) => {
     if (chat.id !== e.chatId) return chat
@@ -916,13 +944,13 @@ function onLlmCalendarReplies(
       ...chat,
       messages: chat.messages.map((message) => {
         if (message.id !== key) return message
-        const added = e.replies.filter(
+        const added = incoming.filter(
           (reply) =>
             !message.replies.some((existing) => normalizeReply(existing) === normalizeReply(reply)),
         )
         if (added.length === 0) return message
         touched = true
-        return { ...message, replies: [...message.replies, ...added] }
+        return { ...message, replies: [...added, ...message.replies] }
       }),
     }
   })
@@ -1064,6 +1092,7 @@ function onOffline(s: AppState, g: Gesture): AppState {
           reply: scr.reply,
           mode: scr.mode,
           startAt: Date.now(),
+          ...(scr.voiceText === undefined ? {} : { voiceText: scr.voiceText }),
         },
       }
     case 'swipeDown':
@@ -1197,7 +1226,12 @@ function onHeard(s: AppState, g: Gesture): AppState {
  * SENDING with the recording the page already holds, no text. The screen names
  * the attempt so a late answer resolves the same screen it came from.
  */
-function toSendingVoice(s: AppState, chatId: string, msgIndex: number): AppState {
+function toSendingVoice(
+  s: AppState,
+  chatId: string,
+  msgIndex: number,
+  voiceText?: string,
+): AppState {
   const chat = chatById(s, chatId)
   const msg = chat ? unreadMsgs(chat, s.read)[msgIndex] : undefined
   return {
@@ -1210,15 +1244,18 @@ function toSendingVoice(s: AppState, chatId: string, msgIndex: number): AppState
       reply: '',
       mode: 'voice',
       startAt: Date.now(),
+      ...(voiceText === undefined || voiceText.trim().length === 0 ? {} : { voiceText }),
     },
   }
 }
 
 /**
- * HEARD → SENDING with the recording: the second outcome of one audio (§7).
+ * HEARD → SENDING with the recording: the second outcome of one audio (§7). The
+ * words are already known here, so they travel with the attempt — no second
+ * recognition of the same recording (v0.8.3).
  */
 function sendVoiceFrom(s: AppState, scr: Extract<Screen, { kind: 'heard' }>): AppState {
-  return toSendingVoice(s, scr.chatId, scr.msgIndex)
+  return toSendingVoice(s, scr.chatId, scr.msgIndex, scr.variant === 'ok' ? scr.text : undefined)
 }
 
 function startListeningAgain(s: AppState, mode: 'hold' | 'tap'): AppState {
@@ -1295,22 +1332,6 @@ function onListClick(s: AppState, index: number): AppState {
             msgIndex: scr.msgIndex,
             reply: action.reply,
             from: 'replies',
-          },
-        }
-      }
-      if (action.kind === 'createEvent') {
-        const window = eventWindowOf(msg)
-        const messageId = anchorId(msg)
-        if (!window || !messageId) return s
-        return {
-          ...s,
-          screen: {
-            kind: 'eventConfirm',
-            chatId: scr.chatId,
-            msgIndex: scr.msgIndex,
-            messageId,
-            from: window.from,
-            to: window.to,
           },
         }
       }
@@ -1500,6 +1521,7 @@ function finishSending(s: AppState, now: number, ok: boolean, at?: string): AppS
           messageId: scr.messageId,
           reply: scr.reply,
           mode: scr.mode,
+          ...(scr.voiceText === undefined ? {} : { voiceText: scr.voiceText }),
         },
       }
     }
@@ -1530,6 +1552,10 @@ function finishSending(s: AppState, now: number, ok: boolean, at?: string): AppS
 
   if (scr.mode === 'reply' || scr.mode === 'voice') {
     const when = at ? new Date(at) : new Date(now)
+    // The first wave's window (the message asked about a time) travels with the
+    // receipt: the meeting is offered here, after sending, not among the options.
+    const answered = chat?.messages.find((message) => anchorId(message) === scr.messageId)
+    const window = answered ? eventWindowOf(answered, now) : null
     // The person travels with the receipt: after the reply the feed is
     // refreshed and this chat may already be gone from it.
     return {
@@ -1538,10 +1564,12 @@ function finishSending(s: AppState, now: number, ok: boolean, at?: string): AppS
       screen: {
         kind: 'sent',
         chatId: scr.chatId,
+        messageId: scr.messageId,
         reply: scr.reply,
         at: timeStr(Number.isNaN(when.getTime()) ? new Date(now) : when),
         person,
         ...(scr.mode === 'voice' ? { voice: true } : {}),
+        ...(window ? { window } : {}),
       },
     }
   }

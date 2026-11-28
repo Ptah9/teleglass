@@ -804,3 +804,48 @@ test('events without a session or with a broken window are null and ask nothing'
     s.close()
   }
 })
+
+// ---------------------------------------------------------------------------
+// A window past the cached week asks freeBusy for its own day: the same
+// request and parsing as the week, without touching the 5-minute cache.
+// ---------------------------------------------------------------------------
+
+test('busyRange asks freeBusy for the given range and leaves the week cache alone', async () => {
+  const s = setup({ google: { busy: { primary: [tomorrow(1)] } } })
+  const from = Date.parse('2026-12-07T00:00:00+03:00')
+  const to = from + 24 * 3600_000
+  try {
+    await connect(s)
+    const busy = await s.service.busyRange(SESSION, from, to)
+    assert.ok(busy)
+    assert.equal(busy.intervals.length, 1)
+
+    const call = [...s.calls].reverse().find((item) => item.url.includes('/freeBusy'))
+    assert.ok(call)
+    const body = JSON.parse(call.body)
+    assert.equal(body.timeMin, new Date(from).toISOString())
+    assert.equal(body.timeMax, new Date(to).toISOString())
+    assert.equal(body.timeZone, 'Europe/Moscow')
+
+    // The point answer must not become the week: the next week call asks Google.
+    const before = s.calls.filter((item) => item.url.includes('/freeBusy')).length
+    await s.service.busyWeek(SESSION)
+    const after = s.calls.filter((item) => item.url.includes('/freeBusy')).length
+    assert.equal(after, before + 1)
+  } finally {
+    s.close()
+  }
+})
+
+test('busyRange with a broken range is null and asks nothing', async () => {
+  const s = setup()
+  try {
+    await connect(s)
+    const before = s.calls.length
+    assert.equal(await s.service.busyRange(SESSION, Number.NaN, Date.now()), null)
+    assert.equal(await s.service.busyRange(SESSION, Date.now(), Date.now()), null)
+    assert.equal(s.calls.length, before)
+  } finally {
+    s.close()
+  }
+})

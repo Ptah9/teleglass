@@ -176,6 +176,15 @@ export interface Api {
    * options are on screen; a failure is an empty list, never an error screen.
    */
   calendarReplies(chatId: string, messageId: string): Promise<{ replies: string[] }>
+  /**
+   * The meeting time a voice reply named, read from the transcript. `null` is
+   * the honest answer for "no date and time" and for any model failure.
+   */
+  window(
+    chatId: string,
+    messageId: string,
+    text: string,
+  ): Promise<{ from: string; to: string } | null>
   /** Models advertised by the backend; `current` is what it would use now. */
   llmModels(): Promise<LlmModels>
   /**

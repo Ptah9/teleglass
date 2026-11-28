@@ -142,11 +142,29 @@ export interface Page {
     result: { ok: boolean; text: string },
   ): void
   /**
+   * The voice reply named a time (or did not): the receipt on screen gains the
+   * meeting offer in place. `null` changes nothing.
+   */
+  applyEventWindow(
+    chatId: string,
+    messageId: string,
+    window: { from: string; to: string } | null,
+  ): void
+  /**
    * HEARD → SENDING voice: the WebView uploads the same recording as a voice
    * note. The page keeps the PCM of the last recording for exactly this.
+   * `text` is the transcript that is already on screen (HEARD), `null` when the
+   * recording was never recognized (the voice note from LISTENING).
    */
   onSendVoice(
-    cb: ((chatId: string, messageId: string, pcm: Uint8Array) => void) | null,
+    cb:
+      | ((
+          chatId: string,
+          messageId: string,
+          pcm: Uint8Array,
+          text: string | null,
+        ) => void)
+      | null,
   ): void
   subscribe(cb: (s: AppState) => void): () => void
   state(): AppState
@@ -184,7 +202,14 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
   /** Set by the WebView: it transcribes an incoming voice message. */
   let incomingTranscriptHandler: ((chatId: string, messageId: string) => void) | null = null
   /** Set by the WebView: it uploads the recording as a voice note. */
-  let voiceHandler: ((chatId: string, messageId: string, pcm: Uint8Array) => void) | null = null
+  let voiceHandler:
+    | ((
+        chatId: string,
+        messageId: string,
+        pcm: Uint8Array,
+        text: string | null,
+      ) => void)
+    | null = null
   /** Set by the WebView: it inserts the meeting, the page shows the result. */
   let eventHandler:
     | ((input: {
@@ -596,7 +621,12 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
     const key = `${scr.chatId}#${scr.messageId}`
     if (sendsInFlight.has(key)) return
     sendsInFlight.add(key)
-    voiceHandler(scr.chatId, scr.messageId, lastPcm ?? new Uint8Array())
+    voiceHandler(
+      scr.chatId,
+      scr.messageId,
+      lastPcm ?? new Uint8Array(),
+      scr.voiceText ?? null,
+    )
   }
 
   /**
@@ -881,6 +911,15 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
     publish(reduce(s, { type: 'eventResult', ...result }))
   }
 
+  /** The voice reply named a time: the receipt gains the offer without a rebuild. */
+  function applyEventWindow(
+    chatId: string,
+    messageId: string,
+    window: { from: string; to: string } | null,
+  ): void {
+    publish(reduce(s, { type: 'eventWindow', chatId, messageId, window }))
+  }
+
   /**
    * The read mark did not reach Telegram: that message is still unread there.
    * Hiding it here would make the glasses' counter disagree with the phone.
@@ -959,7 +998,14 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
   }
 
   function onSendVoice(
-    cb: ((chatId: string, messageId: string, pcm: Uint8Array) => void) | null,
+    cb:
+      | ((
+          chatId: string,
+          messageId: string,
+          pcm: Uint8Array,
+          text: string | null,
+        ) => void)
+      | null,
   ): void {
     voiceHandler = cb
     if (cb !== null) maybeRequestVoice()
@@ -1006,6 +1052,7 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
     applyCalendarReplies,
     onCreateEvent,
     applyEventResult,
+    applyEventWindow,
     onSend,
     applySend,
     applyUnread,

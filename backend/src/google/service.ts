@@ -120,6 +120,11 @@ export interface GoogleApi {
   /** For the LLM: the week's busy intervals, cached for five minutes. */
   busyWeek(sessionId: string): Promise<WeekBusy | null>
   /**
+   * A one-off freeBusy for any range, for a window the week does not cover.
+   * Not cached: the caller asks once per message.
+   */
+  busyRange(sessionId: string, fromMs: number, toMs: number): Promise<WeekBusy | null>
+  /**
    * The events of the same calendars freeBusy covers, inside one window, with
    * their titles. Best effort: `null` means Google did not answer, and the
    * second call then knows only that the time is busy.
@@ -343,31 +348,48 @@ export class GoogleService implements GoogleApi {
     }
 
     const started = Date.now()
+    const bounds = this.weekBounds(started)
+    const busy = await this.fetchBusy(sessionId, bounds.from, bounds.to)
+    if (busy === null) return null
+    this.week.set(sessionId, { expiresAt: Date.now() + CACHE_TTL_MS, busy })
+    this.log.info('google.ok', { ms: Date.now() - started, cached: false })
+    return busy
+  }
+
+  /**
+   * A freeBusy for one arbitrary range (a window past the cached week). Same
+   * request and the same parsing as the week; deliberately not cached: one
+   * message asks once, and the next window is a different range.
+   */
+  async busyRange(sessionId: string, fromMs: number, toMs: number): Promise<WeekBusy | null> {
+    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs) return null
+    return this.fetchBusy(sessionId, fromMs, toMs)
+  }
+
+  /** The one place that talks to `freeBusy`; `null` is "Google did not answer". */
+  private async fetchBusy(
+    sessionId: string,
+    fromMs: number,
+    toMs: number,
+  ): Promise<WeekBusy | null> {
     const accessToken = await this.accessToken(sessionId)
     if (accessToken === null) return null
-    const bounds = this.weekBounds(started)
 
     try {
-      const ids = await this.calendars(accessToken)
+      const calendars = await this.calendars(accessToken)
       const body = await this.postJson(
         FREEBUSY_URL,
         accessToken,
         {
-          timeMin: new Date(bounds.from).toISOString(),
-          timeMax: new Date(bounds.to).toISOString(),
+          timeMin: new Date(fromMs).toISOString(),
+          timeMax: new Date(toMs).toISOString(),
           timeZone: 'Europe/Moscow',
-          items: ids.map((calendar) => ({ id: calendar.id })),
+          items: calendars.map((calendar) => ({ id: calendar.id })),
         },
         'freebusy',
       )
       const merged = mergeBusy(body)
-      const busy: WeekBusy = {
-        intervals: merged,
-        almostFull: merged.length > MAX_BUSY_INTERVALS,
-      }
-      this.week.set(sessionId, { expiresAt: Date.now() + CACHE_TTL_MS, busy })
-      this.log.info('google.ok', { ms: Date.now() - started, cached: false })
-      return busy
+      return { intervals: merged, almostFull: merged.length > MAX_BUSY_INTERVALS }
     } catch (err) {
       const reason = err instanceof Error ? err.message : 'unknown'
       this.log.warn('google.failed', { reason })

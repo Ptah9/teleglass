@@ -97,6 +97,10 @@ function makeLlm(overrides = {}) {
       calls.push(['calendarReplies', token, chatId, messageId])
       return { replies: ['c'] }
     },
+    async window(token, chatId, messageId, text) {
+      calls.push(['window', token, chatId, messageId, text])
+      return null
+    },
     ...overrides,
   }
   return { llm, calls }
@@ -827,5 +831,57 @@ test('POST /google/event without a window is 400 and never reaches Google', asyn
     assert.equal(response.status, 400)
     assert.deepEqual(JSON.parse(response.body), { error: 'unknown' })
   }
+  assert.equal(calls.length, 0)
+})
+
+test('POST /llm/window answers the window from the words, or null', async () => {
+  const { service } = makeService()
+  const window = { from: '2026-12-01T12:00:00.000Z', to: '2026-12-01T13:00:00.000Z' }
+  const { llm, calls } = makeLlm({
+    window: async (token, chatId, messageId, text) => {
+      calls.push(['window', token, chatId, messageId, text])
+      return window
+    },
+  })
+  const response = await handle(
+    deps(service, undefined, llm),
+    request('POST', '/llm/window', {
+      token: 't',
+      body: JSON.stringify({ chatId: 'user:1', messageId: '42', text: 'давай в 12' }),
+    }),
+  )
+  assert.equal(response.status, 200)
+  assert.deepEqual(JSON.parse(response.body), window)
+  assert.deepEqual(calls.at(-1), ['window', 't', 'user:1', '42', 'давай в 12'])
+
+  const none = await handle(
+    deps(service, undefined, makeLlm().llm),
+    request('POST', '/llm/window', {
+      token: 't',
+      body: JSON.stringify({ chatId: 'user:1', messageId: '42', text: 'ничего про время' }),
+    }),
+  )
+  assert.equal(none.status, 200)
+  assert.equal(JSON.parse(none.body), null)
+})
+
+test('POST /llm/window without text or a token is refused before the model', async () => {
+  const { service } = makeService()
+  const { llm, calls } = makeLlm()
+  for (const body of ['{', '{"chatId":"user:1","messageId":"42"}', '{"chatId":"user:1","messageId":"42","text":"  "}']) {
+    const response = await handle(
+      deps(service, undefined, llm),
+      request('POST', '/llm/window', { token: 't', body }),
+    )
+    assert.equal(response.status, 400)
+    assert.deepEqual(JSON.parse(response.body), { error: 'unknown' })
+  }
+  const unauthorized = await handle(
+    deps(service, undefined, llm),
+    request('POST', '/llm/window', {
+      body: JSON.stringify({ chatId: 'user:1', messageId: '42', text: 'давай в 12' }),
+    }),
+  )
+  assert.equal(unauthorized.status, 401)
   assert.equal(calls.length, 0)
 })

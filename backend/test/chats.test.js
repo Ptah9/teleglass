@@ -74,6 +74,14 @@ test('a dialog without a last message is skipped', () => {
   assert.equal(chatSummaryOf(dialog({ message: undefined })), null)
 })
 
+test('a bidi override in a display name does not reach the screen', () => {
+  // Measured 29.11.2026 on a live chat: the name `Ptah ("\u2067;("` rendered
+  // on the glasses as `(";")`, because U+2067 reverses what follows it.
+  const row = chatSummaryOf(dialog({ title: 'Ptah ("\u2067;("', name: undefined }))
+  assert.equal(row.title, 'Ptah (" ;("')
+  assert.ok(!row.title.includes('\u2067'))
+})
+
 test('a chat id carries the kind Telegram needs to resolve the peer', () => {
   assert.equal(chatIdOf(dialog()), 'channel:-100123')
   assert.equal(chatIdOf(dialog({ id: undefined })), null)

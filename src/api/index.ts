@@ -96,6 +96,7 @@ export const api: Api = {
   replies: async (chatId, messageId) => (await ready()).replies(chatId, messageId),
   calendarReplies: async (chatId, messageId) =>
     (await ready()).calendarReplies(chatId, messageId),
+  window: async (chatId, messageId, text) => (await ready()).window(chatId, messageId, text),
   llmModels: async () => (await ready()).llmModels(),
   googleStatus: async () => (await ready()).googleStatus(),
   googleStart: async () => (await ready()).googleStart(),

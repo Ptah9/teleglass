@@ -336,6 +336,12 @@ export function createDemoApi(options: DemoApiOptions = {}): Api {
       return { replies: [] }
     },
 
+    async window() {
+      // There is no model behind the demo: no window is the honest answer.
+      await sleep(200)
+      return null
+    },
+
     async llmModels(): Promise<LlmModels> {
       await sleep(120)
       return {

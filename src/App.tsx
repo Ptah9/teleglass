@@ -212,6 +212,22 @@ export default function App() {
         .sendReply(chatId, messageId, text)
         .then((sent) => {
           page.applySend({ chatId, messageId, ok: true, at: sent.at })
+          // The window the first wave named belongs to the message, not to the
+          // option that was actually sent: «давай в 18:20» sent 18:20, and an
+          // event at 17:20 would be the wrong meeting. One short call on the
+          // sent words replaces the window when they name another time; no
+          // words, no call, the first wave's window stays.
+          if (mode !== 'quick' && text.trim().length > 0) {
+            void api
+              .window(chatId, messageId, text)
+              .then((window) => {
+                if (window) page.applyEventWindow(chatId, messageId, window)
+              })
+              .catch((err: unknown) => {
+                // The sent text is the person's, not diagnostics.
+                console.warn('[teleglass] the meeting time was not re-read from the reply:', err)
+              })
+          }
           // SENT does not wait for the mark (ux-flow § Подтверждения), but the
           // refreshed feed must see it: reload after the mark has settled.
           const marked =
@@ -307,17 +323,40 @@ export default function App() {
    * HEARD → swipe ↑ sends the same recording as a Telegram voice note. A retry
    * from OFFLINE reuses the same `chatId + messageId` anchor, so `random_id`
    * cannot produce a second note.
+   *
+   * v0.8.3: the reply's own words may name a time. When the first wave had no
+   * window, the receipt gets the meeting offer as soon as the transcript allows:
+   * the HEARD text is reused (no second recognition), LISTENING audio is
+   * recognized once for this.
    */
   useEffect(() => {
     if (!page) return
-    page.onSendVoice((chatId, messageId, pcm) => {
+    const proposeMeeting = async (
+      chatId: string,
+      messageId: string,
+      said: string | null,
+      audio: string,
+    ): Promise<void> => {
+      try {
+        const transcript = said ?? (await api.transcribe(audio, 'pcm')).text
+        if (transcript.trim().length === 0) return
+        const window = await api.window(chatId, messageId, transcript)
+        if (window) page.applyEventWindow(chatId, messageId, window)
+      } catch (err: unknown) {
+        // The words themselves are never logged; only the fact of a failure.
+        console.warn('[teleglass] the meeting time was not found in the voice reply:', err)
+      }
+    }
+
+    page.onSendVoice((chatId, messageId, pcm, text) => {
       if (!api.demo && pcm.byteLength === 0) {
         // Nothing was recorded (capture refused): a retry cannot help.
         page.applySend({ chatId, messageId, ok: false, gone: true })
         return
       }
+      const audio = toBase64(pcm)
       api
-        .sendVoice(chatId, messageId, toBase64(pcm))
+        .sendVoice(chatId, messageId, audio)
         .then((sent) => {
           page.applySend({ chatId, messageId, ok: true, at: sent.at })
           // Same rule as a text reply: the answered message becomes read.
@@ -328,6 +367,12 @@ export default function App() {
               page.applyUnread(chatId, messageId)
             })
             .finally(() => void reloadFeed())
+          // Only when the first wave did not already name a window: that offer
+          // is on the receipt and needs no second opinion.
+          const screen = page.state().screen
+          if (screen.kind === 'sent' && screen.messageId === messageId && !screen.window) {
+            void proposeMeeting(chatId, messageId, text, audio)
+          }
         })
         .catch((err: unknown) => {
           console.warn('[teleglass] the voice message was not sent:', err)

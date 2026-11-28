@@ -5,6 +5,20 @@ pick with a gesture → confirm → send. One WebView serves both surfaces: the
 phone (login and settings) and the glasses (a render target driven by Even Hub
 containers).
 
+**v0.8.3 — where it is free.** The second call no longer leaves the model to
+guess: it gets `Free from 15:35` (the first 15-minute gap of the week at or after
+the window) or `No free time this week`, and the system prompt allows an
+alternative only from that line. A 14-minute gap is not a slot. A window past
+the 7-day cache, up to 60 days ahead, is asked for by its own day instead of
+being dropped.
+
+Options are answers, not promises: on a time question the first wave offers a yes
+and a no with another time, never «I'll check my calendar». The calendar wave
+**replaces** the set instead of appending — «yes, 12 is fine» is wrong once the
+calendar says the person has a class at 12 — and an empty second answer leaves the
+first options untouched. Options must differ by intent (agree, decline with
+another time, ask), not by wording.
+
 **v0.8.2 — a meeting from a reply.** When the first answer names a time window
 (`calendar: {from,to}`), REPLY gets a `Create event` row: tap → `CREATE EVENT?`
 with the chat and the window → `POST /google/event` inserts it into the primary
@@ -20,8 +34,11 @@ focus. Reconnecting is the only way to refresh the 7-day Testing token.
 
 **v0.8 - the calendar as context.** With Google Calendar connected, a
 conversation about time is answered with the week's busy slots in the prompt:
-the first options stay calendar-free, a second call may add one more that uses
-the free time. Voice from v0.7 is unchanged.
+the first options stay calendar-free, a second call replaces them with a set that
+uses
+the free time and the names of the events in that window ("I have a class"), so
+the answer is "I'm busy with my class", not "busy". An event marked private
+travels as its time only. Voice from v0.7 is unchanged.
 
 **v0.7 — voice.** The glasses microphone records, whisper.cpp on our backend
 turns the recording into text, and the text goes out through `SEND?` like a typed
@@ -190,12 +207,13 @@ implementation is `src/api/client.ts`.
 | `PUT` | `/api/settings` | mirror `{ lang, quickReply, tone, selectedChats, llmModel }` for the LLM |
 | `POST` | `/api/llm/key` | `{ apiKey }` — the backend stores the key; the WebView never keeps it |
 | `POST` | `/api/llm/replies` | `{ chatId, messageId }` → `{ summary, replies: [1..2], calendar: { from, to } \| null }`; a failure is 502 `{ error: "llm" }`, one request in flight per chat and 20 a minute per session is 429 `{ error: "llm" }` |
-| `POST` | `/api/llm/replies/calendar` | the second, calendar-aware wave: `{ chatId, messageId }` → `{ replies: [0..1] }`; no Google, no claim or a window outside the week is an empty list, never an error |
+| `POST` | `/api/llm/replies/calendar` | the second, calendar-aware wave: `{ chatId, messageId }` → `{ replies: [0..2] }`; `[]` means the busy data changed nothing and the first options stay, the page replaces the set otherwise; no Google, no claim or a window past 60 days is an empty list, never an error |
 | `GET` | `/api/llm/models` | `{ models: [{ id, label }], current }` for the T3 picker |
-| `GET` | `/api/google/start` | `302` to Google's consent page; the one-time `state` lasts 10 minutes and is bound to the session. The WebView (which sends `Accept: application/json`) gets `{ url }` instead: a browser tab cannot carry our bearer header |
+| `GET` | `/api/google/start` | `302` to Google's consent page; the one-time `state` lasts 30 minutes and is bound to the session. The WebView (which sends `Accept: application/json`) gets `{ url }` instead: a browser tab cannot carry our bearer header |
 | `GET` | `/api/google/callback` | the browser lands here with the code; stores the refresh token AES-GCM-encrypted and answers an HTML «Готово» page. No bearer |
 | `GET` | `/api/google/status` | `{ connected, expiresAt, scopes, needsAuth? }`, never a token |
 | `GET` | `/api/google/freebusy?from&to` | `{ busy: [{ from, to }] \| null }` for the week; `null` means "Google did not answer" |
+| `POST` | `/api/google/event` | `{ chatId, messageId, title, from, to }` → `{ id, htmlLink }`; inserted into `primary`, no attendees, the same pair and start is one event (`iCalUID`), so a retry returns the existing one |
 | `DELETE` | `/api/google` | revoke at Google and drop the stored refresh token |
 
 The session token comes back as `token` and is kept in `localStorage` under
@@ -227,6 +245,12 @@ GOOGLE_REDIRECT_URI=http://localhost:8787/google/callback
 The redirect URI must be the one registered in Google Cloud; the refresh token
 is stored encrypted and never returned. Any of the three missing turns the
 calendar block off — the glasses keep working without it.
+
+Three scopes are asked for: `calendar.freebusy` (busy slots only),
+`calendar.calendarlist.readonly` (the list of calendars — without it Google
+answers `403`, measured 28.11.2026) and `calendar.events` (the names in the
+window and the event insert). Full `calendar` is not requested: sharing and
+deleting calendars are out of scope.
 
 The base URL is `VITE_API_BASE` (default: same-origin `/api`). A remote backend
 needs two things: CORS headers for the WebView origin and its domain in

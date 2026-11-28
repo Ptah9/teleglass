@@ -91,6 +91,11 @@ const CALENDAR_REPLIES_TIMEOUT_MS = 13_000
 /** Google's insert is one request; the glasses must not hang on a dead network. */
 const EVENT_TIMEOUT_MS = 10_000
 /**
+ * The voice window call: the backend allows the model 6 s, so the phone waits a
+ * little longer and gets our `null` rather than an aborted fetch.
+ */
+const WINDOW_TIMEOUT_MS = 10_000
+/**
  * A request came back 401: the token is dead or the Telegram session is gone.
  * The app listens for this and drops the "connected" flag; the client cannot
  * touch React state.
@@ -450,6 +455,18 @@ export function createRealApi(base: string): Api {
         if (typeof item === 'string' && item.trim().length > 0) replies.push(item)
       }
       return { replies: replies.slice(0, 1) }
+    },
+
+    async window(chatId, messageId, text) {
+      const body = await request<unknown>(
+        base,
+        '/llm/window',
+        { method: 'POST', body: JSON.stringify({ chatId, messageId, text }) },
+        WINDOW_TIMEOUT_MS,
+      )
+      const raw = body && typeof body === 'object' ? (body as Record<string, unknown>) : null
+      if (!raw || typeof raw.from !== 'string' || typeof raw.to !== 'string') return null
+      return { from: raw.from, to: raw.to }
     },
 
     async llmModels(): Promise<LlmModels> {
