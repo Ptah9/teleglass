@@ -515,10 +515,19 @@
 
 /* ---------- chat list chrome ---------- */
 
+.select-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--gap-cross);
+  margin-top: var(--gap-same);
+}
+
 .select-all {
   display: flex;
   align-items: center;
   gap: var(--gap-same);
+  flex: 1 1 0;
+  min-width: 0;
   min-height: var(--tap);
   margin-top: var(--gap-same);
   padding: 0 3px;
@@ -529,6 +538,12 @@
   font-weight: 400;
   letter-spacing: -0.13px;
   cursor: pointer;
+}
+
+/* A group button with no groups in this build: visible, honest, not a trap. */
+.select-all:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .save-bar {

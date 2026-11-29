@@ -379,7 +379,12 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
       console.warn('[teleglass] the picture was not loaded:', err)
     }
     if (bytes !== null) {
-      for (let attempt = 0; attempt < 2; attempt++) {
+      // The host builds the container while the page is being rebuilt: an image
+      // sent in the same tick finds no container 11 yet ("container 11 not
+      // found", simulator, 29.11). One beat, then two longer retries.
+      const pauses = [150, 400]
+      for (let attempt = 0; attempt <= pauses.length; attempt++) {
+        if (attempt > 0) await new Promise((done) => window.setTimeout(done, pauses[attempt - 1]))
         if (await target.photo(bytes)) {
           console.log('[teleglass] photo drawn, bytes:', bytes.byteLength)
           return
@@ -390,8 +395,8 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
   }
 
   /**
-   * The blob → the host's own format: fit the container by "cover" (fill it,
-   * crop the long side evenly), then Gray4. The glasses have no colours, so
+   * The blob → the host's own format: fit the whole picture into the container
+   * (contain, black bars), then Gray4. The glasses have no colours, so
    * brightness is the whole picture.
    */
   async function gray4Of(blob: Blob): Promise<Uint8Array | null> {

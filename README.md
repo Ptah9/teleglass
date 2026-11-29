@@ -5,6 +5,19 @@ pick with a gesture → confirm → send. One WebView serves both surfaces: the
 phone (login and settings) and the glasses (a render target driven by Even Hub
 containers).
 
+## What existed before the hackathon
+
+Nothing. The first commit in this repository is `8ba0037`, 24 November 2026 —
+the project was written from scratch during the hackathon window. No part of the
+application, the backend, the prompt, the Telegram layer or the glasses UI
+existed before it; the only third-party code is in `node_modules` (Even Hub SDK,
+`teleproto`, React and the build tooling), and the only borrowed design is the
+official Even Hub container model, which the SDK documents.
+
+Groups are listed and selectable in the chat picker, but a message from a group
+carries no author yet: the contract has no sender field. Sender names, group
+threads and per-sender context are the next step, not a hidden feature.
+
 **v0.8.3 — where it is free.** The second call no longer leaves the model to
 guess: it gets `Free from 15:35` (the first 15-minute gap of the week at or after
 the window) or `No free time this week`, and the system prompt allows an

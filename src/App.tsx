@@ -756,7 +756,6 @@ export default function App() {
       t={t}
       settings={settings}
       onChange={updateSettings}
-      appState={appState}
     />
   )
 }

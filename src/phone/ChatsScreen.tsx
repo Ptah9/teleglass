@@ -29,12 +29,10 @@ export function ChatsScreen({
   t,
   settings,
   onChange,
-  unreadIds,
 }: {
   t: TFunc
   settings: Settings
   onChange: (patch: Partial<Settings>) => void
-  unreadIds: ReadonlySet<string>
 }) {
   const [load, setLoad] = useState<Load>('loading')
   const [chats, setChats] = useState<ChatSummary[]>([])
@@ -78,10 +76,14 @@ export function ChatsScreen({
 
   // Real chats carry their own unread count; the demo/mock inbox is what the
   // glasses page knows about, so it is the fallback for chats without one.
-  const isUnread = (chat: ChatSummary) =>
-    chat.unread !== undefined ? chat.unread > 0 : unreadIds.has(chat.id)
-  const unread = chats.filter(isUnread)
-  const allUnreadSelected = unread.length > 0 && unread.every((chat) => selected.has(chat.id))
+  const privateChats = chats.filter((chat) => chat.id.startsWith('user:'))
+  // Everything that is not a private dialog is a group or a channel: Telegram
+  // gives `chat:` for a small group and `channel:` for a megagroup.
+  const groupChats = chats.filter((chat) => !chat.id.startsWith('user:'))
+  const allPrivateSelected =
+    privateChats.length > 0 && privateChats.every((chat) => selected.has(chat.id))
+  const allGroupsSelected =
+    groupChats.length > 0 && groupChats.every((chat) => selected.has(chat.id))
 
   function toggle(id: string) {
     setSelected((prev) => {
@@ -92,11 +94,11 @@ export function ChatsScreen({
     })
   }
 
-  function toggleUnread() {
+  function toggleKind(kind: readonly ChatSummary[], allSelected: boolean) {
     setSelected((prev) => {
       const next = new Set(prev)
-      if (allUnreadSelected) for (const chat of unread) next.delete(chat.id)
-      else for (const chat of unread) next.add(chat.id)
+      if (allSelected) for (const chat of kind) next.delete(chat.id)
+      else for (const chat of kind) next.add(chat.id)
       return next
     })
   }
@@ -142,17 +144,33 @@ export function ChatsScreen({
               </div>
             </div>
 
-            {chats.length > 0 && unread.length > 0 ? (
-              <button
-                type="button"
-                className="select-all"
-                role="checkbox"
-                aria-checked={allUnreadSelected}
-                onClick={toggleUnread}
-              >
-                <Checkbox checked={allUnreadSelected} />
-                <span>{t('phone.chats.selectUnread')}</span>
-              </button>
+            {chats.length > 0 ? (
+              <div className="select-row">
+                <button
+                  type="button"
+                  className="select-all"
+                  role="checkbox"
+                  aria-checked={allPrivateSelected}
+                  onClick={() => toggleKind(privateChats, allPrivateSelected)}
+                >
+                  <Checkbox checked={allPrivateSelected} />
+                  <span>{t('phone.chats.selectPrivate')}</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="select-all"
+                  role="checkbox"
+                  aria-checked={allGroupsSelected}
+                  aria-disabled={groupChats.length === 0}
+                  disabled={groupChats.length === 0}
+                  title={groupChats.length === 0 ? t('phone.chats.noGroups') : undefined}
+                  onClick={() => toggleKind(groupChats, allGroupsSelected)}
+                >
+                  <Checkbox checked={allGroupsSelected} />
+                  <span>{t('phone.chats.selectGroups')}</span>
+                </button>
+              </div>
             ) : null}
           </>
         ) : null}

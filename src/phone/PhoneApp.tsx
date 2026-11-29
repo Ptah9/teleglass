@@ -1,7 +1,6 @@
-import { useMemo, useState } from 'react'
+import { useState } from 'react'
 import { api } from '../api'
 import { clearAllLocalData, type Settings } from '../store/settings'
-import type { AppState } from '../state/types'
 import type { TFunc } from '../i18n'
 import { AgentScreen } from './AgentScreen'
 import { AuthScreen } from './AuthScreen'
@@ -22,23 +21,12 @@ export function PhoneApp({
   t,
   settings,
   onChange,
-  appState,
 }: {
   t: TFunc
   settings: Settings
   onChange: (patch: Partial<Settings>) => void
-  appState: AppState
 }) {
   const [tab, setTab] = useState<Tab>('chats')
-
-  const unreadIds = useMemo(() => {
-    const read = appState.read
-    return new Set(
-      appState.chats
-        .filter((chat) => chat.messages.some((message) => !read[message.id]))
-        .map((chat) => chat.id),
-    )
-  }, [appState.chats, appState.read])
 
   async function disconnect() {
     await api.logout()
@@ -69,7 +57,6 @@ export function PhoneApp({
           t={t}
           settings={settings}
           onChange={onChange}
-          unreadIds={unreadIds}
         />
       ) : null}
       {tab === 'agent' ? <AgentScreen t={t} /> : null}
