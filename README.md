@@ -5,6 +5,36 @@ pick with a gesture → confirm → send. One WebView serves both surfaces: the
 phone (login and settings) and the glasses (a render target driven by Even Hub
 containers).
 
+## What it is
+
+Notifications on glasses stop at "read". Replying means finding the phone,
+unlocking it, opening the chat. Teleglass closes that loop: the message appears on
+the glasses with its context, an LLM offers one or two options that differ by
+intent (agree, decline with another time, ask back), a tap sends one. When typing
+is wrong for the moment, hold and speak — the answer goes as a voice note.
+
+- **A real Telegram client, not a bot.** The backend speaks MTProto (`teleproto`),
+  so it sees the same chats, unread counts and history a person does; any account
+  works, not only bots.
+- **Any OpenAI-compatible model.** The model list and vision support come from the
+  provider's own `/models`; the request dialect (thinking / JSON mode / token cap)
+  is three env variables. DeepSeek Flash is the default.
+- **Calendar-aware answers.** A question about time gets the week's busy slots and
+  the titles of that window, so an option reads "I have a class at 12, let's do
+  15:30", not "busy". A meeting named in a reply becomes a Google Calendar event
+  in two taps.
+- **Photos as context, privacy by default.** A vision model puts a one-line
+  description on CHAT ("Photo of a sheet that says GRADIENT-57") with the author's
+  caption under it; holding opens the picture itself, converted to the display's
+  4-bit grey. Spoilers and view-once photos are never downloaded and never sent to
+  a model.
+- **Local by default.** Sessions and keys are encrypted at rest, speech is
+  recognised by a whisper server on the same machine, the prompt carries message
+  text and an in/out mark — no names, titles or phone numbers.
+
+Tracks: **Messaging & News** (primary) and **AI Assistants & Work** (calendar and
+reply drafting).
+
 ## What existed before the hackathon
 
 Nothing. The first commit in this repository is `8ba0037`, 24 November 2026 —
@@ -17,6 +47,32 @@ official Even Hub container model, which the SDK documents.
 Groups are listed and selectable in the chat picker, but a message from a group
 carries no author yet: the contract has no sender field. Sender names, group
 threads and per-sender context are the next step, not a hidden feature.
+
+## Run
+
+```bash
+npm install
+npm run dev            # phone WebView (393 px mockup, fills the viewport)
+npm run dev            # + ?dev=1: glasses preview and gesture buttons
+npm run build          # dictionaries + types + bundle
+npm run simulate       # Even Hub simulator with automation API on :9898
+                       # (the dev server must already run on :5173)
+npm run qr             # QR for the phone app (Local Testing on hardware)
+npm run pack           # .ehpk with the SDK floor pinned (--sdk-ver)
+```
+
+On hardware the phone cannot reach `localhost`, so pin the HMR host to the
+laptop's LAN address (docs `03-test/03-local-testing.md`):
+
+```bash
+HMR_HOST=192.168.1.10 npm run dev
+```
+
+Inside Even App the phone shows `PhoneApp`; the glasses show the containers. The
+`?dev=1` page is the browser remote: the same buttons drive the same logic as the
+gestures on the temple, plus the 576×288 preview.
+
+## Release notes
 
 **v0.8.3 — where it is free.** The second call no longer leaves the model to
 guess: it gets `Free from 15:35` (the first 15-minute gap of the week at or after
@@ -108,30 +164,6 @@ What is real in this version:
 - persistence in `localStorage` (survives the Android WebView being killed);
   the API facade switches to the real backend as soon as it answers, and a
   saved link keeps the real API even when the backend is down.
-
-## Run
-
-```bash
-npm install
-npm run dev            # phone WebView (393 px mockup, fills the viewport)
-npm run dev            # + ?dev=1: glasses preview and gesture buttons
-npm run build          # dictionaries + types + bundle
-npm run simulate       # Even Hub simulator with automation API on :9898
-                       # (the dev server must already run on :5173)
-npm run qr             # QR for the phone app (Local Testing on hardware)
-npm run pack           # .ehpk with the SDK floor pinned (--sdk-ver)
-```
-
-On hardware the phone cannot reach `localhost`, so pin the HMR host to the
-laptop's LAN address (docs `03-test/03-local-testing.md`):
-
-```bash
-HMR_HOST=192.168.1.10 npm run dev
-```
-
-Inside Even App the phone shows `PhoneApp`; the glasses show the containers. The
-`?dev=1` page is the browser remote: the same buttons drive the same logic as the
-gestures on the temple, plus the 576×288 preview.
 
 ## Architecture
 

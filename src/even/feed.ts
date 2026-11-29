@@ -37,7 +37,10 @@ const MAX_PARALLEL = 4
  */
 const FEED_BUDGET_MS = 9_000
 
-export async function loadFeed(selectedChats: string[] | null = null): Promise<FeedSnapshot> {
+export async function loadFeed(
+  selectedChats: string[] | null = null,
+  maxChats = Number.POSITIVE_INFINITY,
+): Promise<FeedSnapshot> {
   // The whole snapshot shares one deadline: `/chats` is a request too.
   const deadline = Date.now() + FEED_BUDGET_MS
   const rows = await api.chats()
@@ -45,9 +48,14 @@ export async function loadFeed(selectedChats: string[] | null = null): Promise<F
   if (api.demo) return { status: 'demo', chats: null, complete: true }
 
   const selected = selectedChats === null ? null : new Set(selectedChats)
-  const unread = rows
+  const unreadAll = rows
     .filter((row) => (row.unread ?? 0) > 0)
     .filter((row) => selected === null || selected.has(row.id))
+  // A background refresh on an account with dozens of channels used to fetch
+  // messages for every one of them on every event: the screen lagged behind the
+  // stream (measured 29.11). It now refreshes the first few and leaves the rest
+  // to the next foreground, which is the only place the list is reordered.
+  const unread = unreadAll.slice(0, maxChats)
   // No cap here: the page cuts the list to 20 AFTER filtering locally read
   // messages. Cutting in the feed would hide the chats that move up once the
   // first ones are read on the glasses.
@@ -95,7 +103,7 @@ export async function loadFeed(selectedChats: string[] | null = null): Promise<F
   if (failed === unread.length || (chats.length === 0 && failed > 0)) {
     return { status: 'error', chats: null, complete: false }
   }
-  return { status: 'ready', chats, complete: failed === 0 && missing === 0 }
+  return { status: 'ready', chats, complete: failed === 0 && missing === 0 && unread.length === unreadAll.length }
 }
 
 async function chatOf(row: ChatSummary): Promise<MockChat | null> {

@@ -179,7 +179,10 @@ export default function App() {
           const known = feed === 'ready' || feed === 'demo'
           if (!known) page.applyChats('loading', null)
           try {
-            const snapshot = await loadFeed(settings.selectedChats)
+            // Foreground reorders and loads the whole list; a background refresh
+            // is only "something changed" and takes the first few chats, so the
+            // screen keeps up on an account with dozens of channels.
+            const snapshot = await loadFeed(settings.selectedChats, reorder ? undefined : 8)
             if (!telegramNow.current) continue
             if (snapshot.status === 'error') {
               // A failed refresh keeps the list the user already sees; only the

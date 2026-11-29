@@ -706,7 +706,6 @@ export class LlmService implements LlmApi {
     const target = known[index] as MessageSummary
     const transcribed = target.text !== messages[index]?.text
 
-    const lang = langOf(known, index, fallbackLang)
     const unread = (await this.auth.unreadCount?.(token, chatId)) ?? 0
     const transcript = known.slice(
       Math.max(0, index + 1 - contextWindow(unread)),
@@ -715,6 +714,10 @@ export class LlmService implements LlmApi {
     const long = isLong(target.text)
     // A photo says "Photo"; its summary is what the person reads on CHAT.
     const picture = target.photo === true || target.sticker === true
+    // A picture without a caption has no language of its own: the neighbours'
+    // Russian used to decide it, and the description came out in Russian on an
+    // English screen (measured 29.11). A wordless picture follows the interface.
+    const lang = target.media === true && picture ? fallbackLang : langOf(known, index, fallbackLang)
 
     // Pictures: only the last MAX_MEDIA_IMAGES of the window, and only when the
     // person asked for them *and* the chosen model can see.
