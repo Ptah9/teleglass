@@ -90,6 +90,7 @@ export const api: Api = {
     (await ready()).sendVoice(chatId, messageId, audio),
   transcribeMessage: async (chatId, messageId) =>
     (await ready()).transcribeMessage(chatId, messageId),
+  photo: async (chatId, messageId) => (await ready()).photo(chatId, messageId),
   markRead: async (chatId, messageId) => (await ready()).markRead(chatId, messageId),
   markChatRead: async (chatId) => (await ready()).markChatRead(chatId),
   putSettings: async (payload) => (await ready()).putSettings(payload),

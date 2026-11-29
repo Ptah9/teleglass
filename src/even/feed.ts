@@ -139,6 +139,11 @@ function toMessage(chatId: string, message: MessageSummary): MockMessage {
     // yet"; the page opens REPLIES with a skeleton and a real request.
     replies: [],
     ...(message.voice === true ? { voice: true } : {}),
+    // A picture is openable on the glasses: the hold asks for the bytes (v0.9.2).
+    ...(message.photo === true ? { photo: true } : {}),
+    ...(message.sticker === true ? { sticker: true } : {}),
+    // Kept for CHAT: a media word is not a caption and is not shown as one.
+    ...(message.media === true ? { media: true } : {}),
   }
 }
 

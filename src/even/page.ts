@@ -1,6 +1,8 @@
 import { makeT } from '../i18n'
+import { api } from '../api'
 import { buildView, type View } from '../view/build'
 import { createTarget, type GlassesTarget, type MenuItem } from './adapter'
+import { toGray4 } from './gray4'
 import {
   anchorId,
   chatById,
@@ -337,6 +339,9 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
         const view = queued
         queued = null
         await target.render(view, menuItems())
+        // The picture goes into a container that has just been created: the
+        // rebuild above is what makes its id exist on the host (v0.9.2).
+        if (view.image) await showPhoto()
       }
     } finally {
       rendering = false
@@ -346,6 +351,69 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
   function requestRender(): void {
     queued = buildView(s, makeT(s.lang))
     void drain()
+  }
+
+  /** Width and height of the picture container: the max the firmware takes. */
+  const PHOTO_W = 288
+  const PHOTO_H = 144
+
+  /**
+   * The picture of the open message: bytes from the backend, Gray4 for the
+   * host, one send at a time. A second failure is not worth a third request —
+   * PHOTO keeps the media word instead of a blank screen (task v0.9.2 §3).
+   */
+  async function showPhoto(): Promise<void> {
+    const scr = s.screen
+    if (scr.kind !== 'photo' || scr.failed === true) return
+    const chat = chatById(s, scr.chatId)
+    const msg = chat ? unreadMsgs(chat, s.read)[scr.msgIndex] : undefined
+    const messageId = msg?.remoteId
+    if (!messageId) {
+      apply({ type: 'photoFailed', chatId: scr.chatId, msgIndex: scr.msgIndex })
+      return
+    }
+    let bytes: Uint8Array | null = null
+    try {
+      bytes = await gray4Of(await api.photo(scr.chatId, messageId))
+    } catch (err) {
+      console.warn('[teleglass] the picture was not loaded:', err)
+    }
+    if (bytes !== null) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (await target.photo(bytes)) {
+          console.log('[teleglass] photo drawn, bytes:', bytes.byteLength)
+          return
+        }
+      }
+    }
+    apply({ type: 'photoFailed', chatId: scr.chatId, msgIndex: scr.msgIndex })
+  }
+
+  /**
+   * The blob → the host's own format: fit the container by "cover" (fill it,
+   * crop the long side evenly), then Gray4. The glasses have no colours, so
+   * brightness is the whole picture.
+   */
+  async function gray4Of(blob: Blob): Promise<Uint8Array | null> {
+    const bitmap = await createImageBitmap(blob)
+    try {
+      const canvas = document.createElement('canvas')
+      canvas.width = PHOTO_W
+      canvas.height = PHOTO_H
+      const ctx = canvas.getContext('2d', { willReadFrequently: true })
+      if (!ctx) return null
+      // A 3:4 photo inside 2:1 shows whole, with black bars: cropping a person's
+      // picture to a band is worse than showing it smaller (owner's call, 29.11).
+      const scale = Math.min(PHOTO_W / bitmap.width, PHOTO_H / bitmap.height)
+      const w = Math.round(bitmap.width * scale)
+      const h = Math.round(bitmap.height * scale)
+      ctx.fillStyle = '#000'
+      ctx.fillRect(0, 0, PHOTO_W, PHOTO_H)
+      ctx.drawImage(bitmap, Math.round((PHOTO_W - w) / 2), Math.round((PHOTO_H - h) / 2), w, h)
+      return toGray4(ctx.getImageData(0, 0, PHOTO_W, PHOTO_H).data, PHOTO_W, PHOTO_H)
+    } finally {
+      bitmap.close()
+    }
   }
 
   /**

@@ -89,6 +89,8 @@ const CONTEXT_FETCH = 30
 /** Pictures per request: the last few, not the whole window (task v0.9 §Границы). */
 const MAX_MEDIA_IMAGES = 4
 const SUMMARY_CHARS = 90
+/** A picture description needs room: two lines on CHAT, not a telegram. */
+const PICTURE_SUMMARY_CHARS = 150
 const REPLY_CHARS = 120
 /**
  * `/llm/replies` budget: one minute and at most this many admissions.
@@ -175,6 +177,8 @@ interface Prepared {
   hidden: number
   /** Pictures the request promised to carry; `images < expected` means a hole. */
   expected: number
+  /** The answered message is a picture: its summary is a description. */
+  picture: boolean
 }
 
 /** A picture the model must never receive: hidden by the sender, or view-once. */
@@ -452,7 +456,7 @@ export class LlmService implements LlmApi {
         this.fail(reason, prepared.model, started)
         throw new ContractError('llm', 502)
       }
-      answer = parseAnswer(completion.content, prepared.long)
+      answer = parseAnswer(completion.content, prepared.long, prepared.picture)
     }
 
     if (answer === null || completion === null) {
@@ -709,6 +713,8 @@ export class LlmService implements LlmApi {
       index + 1,
     )
     const long = isLong(target.text)
+    // A photo says "Photo"; its summary is what the person reads on CHAT.
+    const picture = target.photo === true || target.sticker === true
 
     // Pictures: only the last MAX_MEDIA_IMAGES of the window, and only when the
     // person asked for them *and* the chosen model can see.
@@ -737,6 +743,10 @@ export class LlmService implements LlmApi {
     const cacheKey =
       cacheKeyOf(chatId, messageId, tone, model, lang) +
       (transcribed ? ':transcript' : '') +
+      // A picture answer now carries its description in `summary`; an answer
+      // cached before that (summary "") must not be served in its place. The
+      // version suffix does the same for a changed wording of that description.
+      (picture ? ':picture2' : '') +
       mediaKey
     // A cached answer is answered from the cache; the prompt built below is then
     // never sent, so the pictures are not worth fetching.
@@ -795,12 +805,13 @@ export class LlmService implements LlmApi {
     // cache) and must not name times. `Сейчас` is always there, because the model
     // resolves «завтра» and «в среду» from it.
     const now = nowLine(started)
-    const prompt = promptMessages(lang, tone, long, userItems, now, images)
+    const prompt = promptMessages(lang, tone, long, userItems, now, images, picture)
     return {
       prompt,
       cacheKey,
       model,
       long,
+      picture,
       promptChars: prompt.reduce((sum, message) => sum + contentChars(message.content), 0),
       images: images.length,
       hidden,
@@ -1022,7 +1033,7 @@ function claimPromptOf(prompt: readonly ChatMessage[]): ChatMessage[] {
  * are kept: the prompt names four intents, so three is verbose, not broken.
  * Anything else is `null` — one retry, then an honest failure.
  */
-export function parseAnswer(content: string, long: boolean): LlmReply | null {
+export function parseAnswer(content: string, long: boolean, picture = false): LlmReply | null {
   const raw = stripFence(content)
   if (raw.length === 0) return null
 
@@ -1045,8 +1056,11 @@ export function parseAnswer(content: string, long: boolean): LlmReply | null {
   const replies = accepted === null ? null : accepted.slice(0, 2)
   if (replies === null) return null
 
-  const summary = long
-    ? cutWords(oneLine(stripQuotes(typeof body.summary === 'string' ? body.summary : '')), SUMMARY_CHARS)
+  const summary = long || picture
+    ? cutWords(
+        oneLine(stripQuotes(typeof body.summary === 'string' ? body.summary : '')),
+        picture ? PICTURE_SUMMARY_CHARS : SUMMARY_CHARS,
+      )
     : ''
   return { summary, replies, calendar: parseCalendar(body.calendar) }
 }

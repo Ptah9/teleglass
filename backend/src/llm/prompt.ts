@@ -47,11 +47,14 @@ export function buildSystem(
   tone: Tone,
   long: boolean,
   now: string | null,
+  picture = false,
 ): string {
   const language = lang === 'ru' ? 'Пиши по-русски.' : 'Write in English.'
-  const summary = long
-    ? 'summary — краткое содержание сообщения, не более 90 знаков.'
-    : 'summary — пустая строка "" (сообщение короткое).'
+  const summary = picture
+    ? 'На отвечаемое сообщение пришла картинка. summary — описание ИМЕННО её, до 150 знаков: начни с «Фото, на котором» (для стикера — «Стикер:»), затем что видно. Другие фото и стикеры в переписке — только контекст: не описывай и не перечисляй их.'
+    : long
+      ? 'summary — краткое содержание сообщения, не более 90 знаков.'
+      : 'summary — пустая строка "" (сообщение короткое).'
   const lines = [
     'Ты помогаешь быстро ответить в мессенджере. Верни json по схеме.',
     'Схема: {"summary": "...", "replies": ["..."], "calendar": {"from": "ISO", "to": "ISO"} | null}',
@@ -170,10 +173,11 @@ export function promptMessages(
   transcript: readonly TranscriptItem[],
   now: string | null = null,
   images: readonly PromptImage[] = [],
+  picture = false,
 ): ChatMessage[] {
   const text = buildUser(transcript)
   return [
-    { role: 'system', content: buildSystem(lang, tone, long, now) },
+    { role: 'system', content: buildSystem(lang, tone, long, now, picture) },
     // Without pictures the content stays a plain string, byte for byte: the
     // provider caches on the prefix, and an array wrapper would break the hit.
     { role: 'user', content: images.length > 0 ? withImages(text, images) : text },

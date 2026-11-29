@@ -38,6 +38,8 @@ export interface ViewText {
   readonly content: string
   readonly level: 1 | 2 | 3 | 4
   readonly border?: { width: number; color: number; radius: number }
+  /** Layer order; set only where two containers overlap (PHOTO). */
+  readonly z?: number
   /** Exactly one container per screen captures events. */
   readonly capture?: boolean
 }
@@ -52,11 +54,26 @@ export interface ViewList {
   readonly sel: number
 }
 
+/**
+ * The picture container (v0.9.2). It is created empty, like every container;
+ * the bytes arrive later through `updateImageRawData` (`even/gray4.ts`).
+ */
+export interface ViewImage {
+  readonly id: 'photo'
+  readonly x: number
+  readonly y: number
+  readonly w: number
+  readonly h: number
+  /** Layer order among the page's containers; the text layer is below. */
+  readonly z: number
+}
+
 export interface View {
   /** container ids; identical → texts can be updated without rebuild. */
   readonly shape: string
   readonly texts: ViewText[]
   readonly list?: ViewList
+  readonly image?: ViewImage
 }
 
 /** Shared with the logic so the footer hint and the gesture cannot disagree. */
@@ -147,6 +164,8 @@ export function buildView(s: AppState, t: TFunc): View {
       return chatEmptyView(s, t, s.screen.chatId)
     case 'fulltext':
       return fulltextView(s, t)
+    case 'photo':
+      return photoView(s, t)
     case 'replies':
       return repliesView(s, t)
     case 'eventConfirm':
@@ -294,11 +313,17 @@ function chatView(s: AppState, t: TFunc): View {
   // The counter is in the header, not the footer: the footer is taken by gestures (ux-flow § Жесты).
   // A voice note's body is a transcript, not the author's letters: the header
   // says so before the text (owner's call, 27.11) — the sub line holds the time.
+  // A picture gets the same badge: the hold opens it, the body says "Photo".
   const voice = msg.voice ? ` · ${t('chat.voiceBadge')}` : ''
+  const picture = msg.sticker
+    ? ` · ${t('chat.stickerBadge')}`
+    : msg.photo
+      ? ` · ${t('chat.photoBadge')}`
+      : ''
   const tail = ` · ${t('page.counter', {
     page: scr.msgIndex + 1,
     total: msgs.length,
-  })}${voice}`
+  })}${voice}${picture}`
   const header = fitHeader(chatLabel(chat).toUpperCase(), tail)
 
   // One gesture, two meanings: long message → full text, short one → skip.
@@ -306,11 +331,24 @@ function chatView(s: AppState, t: TFunc): View {
   // a long message without a summary is clipped with "…" on CHAT but the full
   // text must still be reachable.
   const isLong = lineCount(msg.text) > BODY_LINES
-  const isSummary = isLong && msg.summary !== undefined
+  // A picture has a word for a body ("Photo"); once the model has described it,
+  // that description is the body — the hold still opens the picture itself.
+  const described = (msg.photo === true || msg.sticker === true) && (msg.summary ?? '').length > 0
+  const isSummary = (isLong && msg.summary !== undefined) || described
+  // The author's own caption under the picture: `media` is false exactly when
+  // the text is words rather than the word "Photo".
+  const caption = described && msg.media !== true ? msg.text.trim() : ''
 
-  const body = isSummary
-    ? clipLines(msg.summary ?? '', SUMMARY_LINES)
-    : clipLines(msg.text, BODY_LINES)
+  const body = described
+    ? clipLines(
+        caption.length > 0
+          ? `${msg.summary ?? ''}\n${t('chat.caption', { text: caption })}`
+          : (msg.summary ?? ''),
+        SUMMARY_LINES,
+      )
+    : isSummary
+      ? clipLines(msg.summary ?? '', SUMMARY_LINES)
+      : clipLines(msg.text, BODY_LINES)
 
   const specs: TextSpec[] = [
     { id: 'title', slot: 'title', content: header, level: LVL.main },
@@ -329,7 +367,13 @@ function chatView(s: AppState, t: TFunc): View {
   specs.push({
     id: 'footer',
     slot: 'footer',
-    content: isLong ? t('chat.hint.long') : t('chat.hint.short'),
+    // A picture has no full text and nothing to skip: the hold opens it.
+    content:
+      msg.photo || msg.sticker
+        ? t('chat.hint.photo')
+        : isLong
+          ? t('chat.hint.long')
+          : t('chat.hint.short'),
     level: LVL.caption,
   })
 
@@ -388,6 +432,42 @@ function fulltextView(s: AppState, t: TFunc): View {
     { id: 'footer', slot: 'footer', content: t('fulltext.hint'), level: LVL.caption },
   ])
   return { shape: shapeOf(texts), texts }
+}
+
+// ---------------------------------------------------------------------------
+// PHOTO (v0.9.2).
+// ---------------------------------------------------------------------------
+
+/** The picture container covers the middle band: 288 × 144 at 144, 72. */
+const PHOTO_RECT: ViewImage = { id: 'photo', x: 144, y: 72, w: 288, h: 144, z: 1 }
+
+/**
+ * A photo or a static sticker, full screen. Two containers only: a text layer
+ * that captures the gestures (and holds the media word when the bytes never
+ * arrive) and the picture above it. Everything else stays off this screen — the
+ * firmware would draw it on top of the picture.
+ */
+function photoView(s: AppState, t: TFunc): View {
+  const scr = s.screen
+  if (scr.kind !== 'photo') return chatsView(s, t)
+  const chat = chatById(s, scr.chatId)
+  const msg = chat ? unreadMsgs(chat, s.read)[scr.msgIndex] : undefined
+  const word = msg?.sticker === true ? t('chat.sticker') : t('chat.photo')
+  const texts: ViewText[] = [
+    {
+      id: 'body',
+      // The whole canvas, edge to edge: margins would show as a frame.
+      x: 0,
+      y: 0,
+      w: 576,
+      h: 288,
+      content: scr.failed === true ? word : ' ',
+      level: LVL.main,
+      z: 0,
+      capture: true,
+    },
+  ]
+  return { shape: `${shapeOf(texts)}+image`, texts, image: PHOTO_RECT }
 }
 
 // ---------------------------------------------------------------------------

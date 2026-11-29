@@ -34,6 +34,7 @@ import {
  *   GET    /chats                  → ChatSummary[]
  *   GET    /chats/wait?version=<n> → { changed, version } (held until a change)
  *   GET    /chats/:id/messages     → MessageSummary[] (oldest first)
+ *   GET    /chats/:id/photo/:messageId → the picture bytes (v0.9.2)
  *   POST   /chats/:id/send         {messageId, text} → { id, at }
  *   POST   /chats/:id/read         {messageId} or {} → 204
  *   POST   /chats/:id/voice        {messageId, audio} → { id, at }
@@ -111,6 +112,8 @@ const EVENT_TIMEOUT_MS = 10_000
  * little longer and gets our `null` rather than an aborted fetch.
  */
 const WINDOW_TIMEOUT_MS = 10_000
+/** A picture: Telegram's download budget is 8 s on the backend (v0.9.2). */
+const PHOTO_TIMEOUT_MS = 15_000
 /**
  * A request came back 401: the token is dead or the Telegram session is gone.
  * The app listens for this and drops the "connected" flag; the client cannot
@@ -417,6 +420,9 @@ export function createRealApi(base: string): Api {
             // Without this flag the page never asks for the transcript and the
             // voice note stays the word "Voice message" (v0.7 §8).
             ...(r.voice === true ? { voice: true } : {}),
+            // A picture is openable: the hold asks for the bytes (v0.9.2).
+            ...(r.photo === true ? { photo: true } : {}),
+            ...(r.sticker === true ? { sticker: true } : {}),
           },
         ]
       })
@@ -467,6 +473,37 @@ export function createRealApi(base: string): Api {
       const raw = body && typeof body === 'object' ? (body as Record<string, unknown>) : {}
       if (typeof raw.text !== 'string' || raw.text.length === 0) throw new AuthError('stt')
       return { text: raw.text }
+    },
+
+    /**
+     * The picture of a message as the backend got it from Telegram. Its own
+     * `fetch`: the shared `request` parses JSON, and this body is bytes.
+     */
+    async photo(chatId: string, messageId: string): Promise<Blob> {
+      const controller = new AbortController()
+      const timer = window.setTimeout(() => controller.abort(), PHOTO_TIMEOUT_MS)
+      const headers = new Headers({ Accept: 'image/*' })
+      const auth = token()
+      if (auth) headers.set('Authorization', `Bearer ${auth}`)
+      try {
+        let response: Response
+        try {
+          response = await fetch(
+            `${base}/chats/${encodeURIComponent(chatId)}/photo/${encodeURIComponent(messageId)}`,
+            { headers, signal: controller.signal, credentials: 'omit' },
+          )
+        } catch {
+          throw new AuthError('network')
+        }
+        if (response.status === 401) {
+          clearToken()
+          window.dispatchEvent(new Event(UNAUTHORIZED_EVENT))
+        }
+        if (!response.ok) throw new AuthError('unknown', undefined, response.status)
+        return await response.blob()
+      } finally {
+        window.clearTimeout(timer)
+      }
     },
 
     async markRead(chatId: string, messageId: string) {

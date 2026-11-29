@@ -400,6 +400,49 @@ test('a messages route without an id is not a messages route', async () => {
   assert.equal(calls.length, 0)
 })
 
+test('GET /chats/:id/photo/:messageId answers the bytes and the media type', async () => {
+  const bytes = Buffer.from([0xff, 0xd8, 0xff, 0xd9])
+  const seen = []
+  const { service } = makeService({
+    async mediaOf(token, chatId, messageId) {
+      seen.push([token, chatId, messageId])
+      return { bytes, mime: 'image/jpeg' }
+    },
+  })
+  const response = await handle(
+    deps(service),
+    request('GET', '/chats/user%3A1/photo/42', { token: 't' }),
+  )
+  assert.equal(response.status, 200)
+  assert.equal(response.headers['Content-Type'], 'image/jpeg')
+  assert.equal(response.headers['Cache-Control'], 'private, max-age=3600')
+  assert.ok(Buffer.isBuffer(response.body))
+  assert.deepEqual([...response.body], [...bytes])
+  assert.deepEqual(seen, [['t', 'user:1', '42']])
+})
+
+test('the photo route has no bytes without a bearer', async () => {
+  const { service, calls } = makeService()
+  const response = await handle(deps(service), request('GET', '/chats/user%3A1/photo/42'))
+  assert.equal(response.status, 401)
+  assert.deepEqual(JSON.parse(response.body), { error: 'unknown' })
+  assert.equal(calls.length, 0)
+})
+
+test('a refused picture (spoiler, view-once, not a picture) stays 400 unknown', async () => {
+  const { service } = makeService({
+    async mediaOf() {
+      throw new ContractError('unknown', 400)
+    },
+  })
+  const response = await handle(
+    deps(service),
+    request('GET', '/chats/user%3A1/photo/42', { token: 't' }),
+  )
+  assert.equal(response.status, 400)
+  assert.deepEqual(JSON.parse(response.body), { error: 'unknown' })
+})
+
 test('link state carries the token when it is issued', async () => {
   const { service } = makeService({
     async linkState() {

@@ -85,6 +85,10 @@ export interface MessageSummary {
   media?: boolean
   /** The media is a voice note: the page asks for a transcript (v0.7). */
   voice?: boolean
+  /** The message carries a photograph: the page can show the picture (v0.9.2). */
+  photo?: boolean
+  /** A static sticker: also a picture, also shown on the glasses (v0.9.2). */
+  sticker?: boolean
 }
 
 /** What `/stt` accepts: raw glasses PCM or a WAV with a header. */
@@ -284,6 +288,12 @@ export interface Api {
    * `chatId + messageId`: opening it again does not recognize it twice.
    */
   transcribeMessage(chatId: string, messageId: string): Promise<{ text: string }>
+  /**
+   * The picture of a message (v0.9.2): a photo or a static sticker, as the
+   * backend downloaded it. A spoiler, a view-once photo or a message that is
+   * not a picture is an error; the glasses then keep the media word.
+   */
+  photo(chatId: string, messageId: string): Promise<Blob>
   /** Marks one message (and everything older) read on the server side. */
   markRead(chatId: string, messageId: string): Promise<void>
   /** Marks the whole dialog read — the QUICK REPLY draft answers every unread. */

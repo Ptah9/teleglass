@@ -978,7 +978,12 @@ export class TelegramAuthService implements AuthService {
         if (!(photo instanceof Api.Photo)) throw new ContractError('unknown', 400)
         const size = photoThumbOf(photo.sizes)
         const downloaded = await this.wait(
-          client.downloadMedia(message, size === null ? {} : { thumb: size }),
+          // `getThumb` of teleproto understands a plain `PhotoSize` object and a
+          // numeric index, but not `PhotoSizeProgressive`: passing one left the
+          // thumb undefined and the download failed with a bare Error (measured
+          // 29.11 on message 98). For a progressive size we let the library
+          // choose, which is the largest — slower, but it arrives.
+          client.downloadMedia(message, size instanceof Api.PhotoSize ? { thumb: size } : {}),
           this.left(started, MEDIA_DOWNLOAD_MS),
         )
         const jpeg = await this.bytesOf(downloaded)
@@ -1028,8 +1033,16 @@ export class TelegramAuthService implements AuthService {
         throw err
       }
       // No names, no bytes: the reason and the RPC tag are enough to find out
-      // why a picture did not arrive.
-      this.log.warn('media.failed', { chatId, reason: 'download', rpc: rpcField(err) })
+      // why a picture did not arrive. A plain `Error` (not an RPC one) carries
+      // only a technical message, so it is logged, cut and stripped.
+      this.log.warn('media.failed', {
+        chatId,
+        reason: 'download',
+        rpc: rpcField(err),
+        ...(err instanceof Error && !(err instanceof ContractError)
+          ? { detail: stripControl(err.message).slice(0, 80) }
+          : {}),
+      })
       throw new ContractError('unknown', 502)
     }
   }

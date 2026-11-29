@@ -48,7 +48,8 @@ export interface IncomingRequest {
 export interface OutgoingResponse {
   status: number
   headers: Record<string, string>
-  body: string
+  /** A picture is bytes, everything else is text (v0.9.2). */
+  body: string | Buffer
 }
 
 const ALLOW_METHODS = 'GET, POST, PUT, DELETE, OPTIONS'
@@ -117,6 +118,16 @@ async function dispatch(
         200,
         await deps.google.freeBusy(token, query.get('from'), query.get('to')),
       )
+    }
+
+    // The picture of one message, bytes as they came from Telegram (v0.9.2).
+    // `mediaOf` is the only judge: it refuses a spoiler, a view-once photo and
+    // anything that is not a picture, before a byte is downloaded.
+    const photo = photoPath(path)
+    if (photo !== null) {
+      if (!token) throw new ContractError('unknown', 401)
+      const image = await deps.auth.mediaOf(token, photo.chatId, photo.messageId)
+      return binary(image.mime, image.bytes)
     }
 
     const chatId = messagesPath(path)
@@ -333,6 +344,22 @@ function json(status: number, value: unknown): OutgoingResponse {
   }
 }
 
+/**
+ * `GET /chats/<id>/photo/<messageId>`: the picture itself. `private` because a
+ * chat photo is the person's, and an hour is the length of one look at it.
+ */
+function binary(mime: string, bytes: Buffer): OutgoingResponse {
+  return {
+    status: 200,
+    headers: {
+      'Content-Type': mime,
+      'Cache-Control': 'private, max-age=3600',
+      'X-Content-Type-Options': 'nosniff',
+    },
+    body: bytes,
+  }
+}
+
 /** 204: the read mark has no body, and the client does not need one. */
 function noContent(): OutgoingResponse {
   return {
@@ -419,6 +446,24 @@ function chatActionPath(
     if (chatId.length === 0 || chatId.length > 96) return null
     const action = match[2] === 'send' ? 'send' : match[2] === 'voice' ? 'voice' : 'read'
     return { chatId, action }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * `/chats/<id>/photo/<messageId>` — the picture route (v0.9.2). Percent-encoded
+ * for the same reason as `messagesPath`.
+ */
+function photoPath(path: string): { chatId: string; messageId: string } | null {
+  const match = /^\/chats\/([^/]+)\/photo\/([^/]+)$/.exec(path)
+  if (!match?.[1] || !match[2]) return null
+  try {
+    const chatId = decodeURIComponent(match[1])
+    const messageId = decodeURIComponent(match[2])
+    if (chatId.length === 0 || chatId.length > 96) return null
+    if (messageId.length === 0 || messageId.length > 32) return null
+    return { chatId, messageId }
   } catch {
     return null
   }

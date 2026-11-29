@@ -140,6 +140,11 @@ export type AppEvent =
     }
   /** A transcript arrived for an incoming voice message of the feed. */
   | { type: 'incomingTranscript'; chatId: string; messageId: string; ok: boolean; text: string }
+  /**
+   * The picture could not be drawn (network, a refused media, the host said no
+   * twice): PHOTO keeps its media word instead of a blank screen (v0.9.2).
+   */
+  | { type: 'photoFailed'; chatId: string; msgIndex: number }
   | { type: 'tick'; now: number }
 
 /** Message from Telegram. A mock in v0.1; the summary field appears when the text is long. */
@@ -147,6 +152,8 @@ export interface MockMessage {
   id: string
   at: string
   text: string
+  /** The text is the media word (`Photo`), not the author's caption. */
+  media?: boolean
   /** If the text does not fit into the CHAT body, CHAT shows the summary. */
   summary?: string
   /** Empty array = NO REPLIES screen. */
@@ -171,6 +178,10 @@ export interface MockMessage {
   voice?: boolean
   /** One transcript attempt is over (success or failure); do not ask again. */
   transcript?: 'done' | 'failed'
+  /** The message carries a photograph: the hold opens it (v0.9.2). */
+  photo?: boolean
+  /** A static sticker: a picture too, opened the same way (v0.9.2). */
+  sticker?: boolean
 }
 
 export interface MockChat {
@@ -214,6 +225,12 @@ export type Screen =
   /** Entered a chat with nothing unread (ux-flow «Пустой чат и пустой список»). */
   | { kind: 'chatEmpty'; chatId: string }
   | { kind: 'fulltext'; chatId: string; msgIndex: number }
+  /**
+   * The picture of a message (v0.9.2): one full-screen text layer that captures
+   * events, and the image container above it. `failed` means the bytes never
+   * arrived and the layer holds the media word instead of a picture.
+   */
+  | { kind: 'photo'; chatId: string; msgIndex: number; failed?: boolean }
   /** Actions from the first frame; variants are appended as they arrive. */
   | { kind: 'replies'; chatId: string; msgIndex: number; sel: number }
   /** The meeting from the reply's window: tap creates, double tap goes back. */

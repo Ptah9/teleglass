@@ -315,6 +315,27 @@ export function createDemoApi(options: DemoApiOptions = {}): Api {
       throw new AuthError('stt')
     },
 
+    /**
+     * No Telegram behind the demo, but the PHOTO screen must not fall into its
+     * "no picture" word either: an 8×8 grey square is enough for the layout.
+     */
+    async photo(): Promise<Blob> {
+      await sleep(120)
+      const canvas = document.createElement('canvas')
+      canvas.width = 8
+      canvas.height = 8
+      const ctx = canvas.getContext('2d')
+      if (!ctx) throw new AuthError('unknown')
+      ctx.fillStyle = '#8a8a8a'
+      ctx.fillRect(0, 0, 8, 8)
+      return await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob(
+          (blob) => (blob ? resolve(blob) : reject(new AuthError('unknown'))),
+          'image/png',
+        )
+      })
+    },
+
     async markRead(chatId: string, messageId: string): Promise<void> {
       await sleep(80)
       const chat = MOCK_CHATS.find((item) => item.id === chatId)

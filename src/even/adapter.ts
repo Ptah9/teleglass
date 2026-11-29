@@ -1,6 +1,9 @@
 import {
   AudioInputSource,
   CreateStartUpPageContainer,
+  ImageContainerProperty,
+  ImageRawDataUpdate,
+  ImageRawDataUpdateResult,
   ListContainerProperty,
   ListItemContainerProperty,
   MenuContainerProperty,
@@ -20,7 +23,7 @@ import {
   type LaunchSource,
 } from '@evenrealities/even_hub_sdk'
 import type { AppEvent, Gesture, Lang } from '../state/types'
-import type { View, ViewList, ViewText } from '../view/build'
+import type { View, ViewImage, ViewList, ViewText } from '../view/build'
 
 /**
  * Bridge between the pure logic and the glasses screen.
@@ -66,6 +69,12 @@ export interface GlassesTarget {
   takePcm(): Uint8Array
   /** Drop whatever was collected; called when a new recording starts. */
   clearPcm(): void
+  /**
+   * Push Gray4 bytes into the picture container of the PHOTO page (v0.9.2).
+   * The container must already exist: the page is rebuilt first, then this.
+   * One call at a time — the host refuses two pictures in flight.
+   */
+  photo(bytes: Uint8Array): Promise<boolean>
 }
 
 /**
@@ -83,6 +92,7 @@ const ATOMIC_REDRAW_MIN = 3
   indicator: 6,
   list: 9,
   divider2: 10,
+  photo: 11,
 }
 
 function textProp(v: ViewText): TextContainerProperty {
@@ -100,6 +110,21 @@ function textProp(v: ViewText): TextContainerProperty {
     content: v.content,
     textColor: v.level,
     isEventCapture: v.capture ? 1 : 0,
+    // Only the PHOTO page orders its two overlapping layers: a page where some
+    // containers have z and some do not is invalid, so it stays unset elsewhere.
+    ...(v.z === undefined ? {} : { zOrderIndex: v.z }),
+  })
+}
+
+function imageProp(v: ViewImage): ImageContainerProperty {
+  return new ImageContainerProperty({
+    xPosition: v.x,
+    yPosition: v.y,
+    width: v.w,
+    height: v.h,
+    containerID: CONTAINER_ID[v.id],
+    containerName: v.id,
+    zOrderIndex: v.z,
   })
 }
 
@@ -265,9 +290,10 @@ function nativeTarget(bridge: EvenAppBridge): GlassesTarget {
 
   function buildPage(view: View, menu: MenuItem[]) {
     return {
-      containerTotalNum: view.texts.length + (view.list ? 1 : 0),
+      containerTotalNum: view.texts.length + (view.list ? 1 : 0) + (view.image ? 1 : 0),
       textObject: view.texts.map(textProp),
       listObject: view.list ? [listProp(view.list)] : undefined,
+      imageObject: view.image ? [imageProp(view.image)] : undefined,
       menuObject: menuProp(safeMenu(menu)),
     }
   }
@@ -348,6 +374,7 @@ function nativeTarget(bridge: EvenAppBridge): GlassesTarget {
     const sig = [
       layout,
       view.list ? view.list.items.join('\u0001') : '-',
+      view.image ? `${view.image.x},${view.image.y},${view.image.w},${view.image.h}` : '-',
       menu.map((m) => m.name).join('\u0001'),
     ].join('#')
 
@@ -458,6 +485,25 @@ function nativeTarget(bridge: EvenAppBridge): GlassesTarget {
       pcmChunks = []
       pcmBytes = 0
     },
+    async photo(bytes) {
+      try {
+        const result = await bridge.updateImageRawData(
+          new ImageRawDataUpdate({
+            containerID: CONTAINER_ID.photo,
+            containerName: 'photo',
+            imageData: bytes,
+          }),
+        )
+        if (!ImageRawDataUpdateResult.isSuccess(result)) {
+          console.warn('[teleglass] updateImageRawData →', result)
+          return false
+        }
+        return true
+      } catch (err) {
+        console.error('[teleglass] updateImageRawData failed:', err)
+        return false
+      }
+    },
   }
 }
 
@@ -522,6 +568,10 @@ function browserTarget(): GlassesTarget {
     },
     clearPcm() {
       /* nothing is collected outside Even App */
+    },
+    async photo() {
+      // No glasses in a browser: the preview draws the screen, the bytes go nowhere.
+      return false
     },
   }
 }

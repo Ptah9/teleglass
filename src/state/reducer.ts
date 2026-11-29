@@ -232,6 +232,11 @@ export function reduce(s: AppState, e: AppEvent): AppState {
       return onEventWindow(s, e)
     case 'incomingTranscript':
       return onIncomingTranscript(s, e)
+    case 'photoFailed': {
+      const scr = s.screen
+      if (scr.kind !== 'photo' || scr.chatId !== e.chatId || scr.msgIndex !== e.msgIndex) return s
+      return { ...s, screen: { ...scr, failed: true } }
+    }
     case 'tick':
       return onTick(s, e.now)
   }
@@ -248,6 +253,8 @@ function onGesture(s: AppState, g: Gesture): AppState {
       return g === 'doubleClick' ? chatsScreen(s) : s
     case 'fulltext':
       return onFulltext(s, g)
+    case 'photo':
+      return onPhoto(s, g)
     case 'replies':
       return onReplies(s, g)
     case 'confirm':
@@ -626,6 +633,11 @@ function onChat(s: AppState, g: Gesture): AppState {
     }
     case 'longPress': {
       if (!msg) return s
+      // A picture opens as a picture: the hold is "show me this", and there is
+      // no text to read instead (v0.9.2).
+      if (msg.photo === true || msg.sticker === true) {
+        return { ...s, screen: { kind: 'photo', chatId: scr.chatId, msgIndex: scr.msgIndex } }
+      }
       // One gesture, two meanings: long message — full text, short one — skip.
       if (isLongMessage(msg)) {
         return { ...s, screen: { kind: 'fulltext', chatId: scr.chatId, msgIndex: scr.msgIndex } }
@@ -643,6 +655,20 @@ function onChat(s: AppState, g: Gesture): AppState {
     default:
       return s
   }
+}
+
+/**
+ * PHOTO (v0.9.2). The picture fills the screen, so there is nothing to tap:
+ * the hold and the back gesture both return to CHAT, where the message is
+ * still unread.
+ */
+function onPhoto(s: AppState, g: Gesture): AppState {
+  const scr = s.screen
+  if (scr.kind !== 'photo') return s
+  if (g === 'longPress' || g === 'doubleClick') {
+    return { ...s, screen: { kind: 'chat', chatId: scr.chatId, msgIndex: scr.msgIndex } }
+  }
+  return s
 }
 
 function onFulltext(s: AppState, g: Gesture): AppState {
