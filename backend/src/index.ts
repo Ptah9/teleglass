@@ -9,6 +9,7 @@ import { loadConfig, type Config } from './config.js'
 import { Db } from './db.js'
 import { GoogleService } from './google/service.js'
 import { createHttpServer } from './http/server.js'
+import { dialectOf } from './llm/provider.js'
 import { LlmService } from './llm/service.js'
 import { Logger, describeError } from './log.js'
 import { SttService } from './stt/service.js'
@@ -28,6 +29,15 @@ async function main(): Promise<void> {
   }
 
   const log = new Logger('info')
+  const dialect = dialectOf(config)
+  // One line that says in which mode the process came up: an endpoint that is
+  // not DeepSeek is diagnosed from here, not from a 400 in the reply path.
+  log.info('llm.dialect', {
+    thinking: dialect.thinking,
+    jsonMode: dialect.jsonMode,
+    tokensField: dialect.tokensField,
+    models: config.llmModels.length > 0 ? 'env' : 'auto',
+  })
   const db = new Db(config.dbPath)
 
   let clients: ClientRegistry
@@ -47,6 +57,9 @@ async function main(): Promise<void> {
 
   const google = new GoogleService({ config, db, log, auth })
   const llm = new LlmService({ config, db, log, auth, google })
+  // Auto mode: fetch the model list now, so `/health` and "sees pictures" do
+  // not wait for someone to open the settings picker (v0.9.1).
+  void llm.warm()
   const stt = new SttService({ config, db, log, auth })
   const voice = new VoiceService({ log, auth })
 

@@ -404,6 +404,18 @@ export class Db {
     return { ...row, media: row.media === 1 }
   }
 
+  /**
+   * A model the phone has chosen at least once, or `''`. Used by the health
+   * check in auto mode: after a restart nothing is discovered yet, but a stored
+   * choice means answers can still be produced (v0.9.1).
+   */
+  storedModel(): string {
+    const row = this.db
+      .prepare("SELECT llm_model FROM settings WHERE llm_model <> '' LIMIT 1")
+      .get() as unknown as { llm_model?: unknown } | undefined
+    return typeof row?.llm_model === 'string' ? row.llm_model : ''
+  }
+
   // ---- LLM key -----------------------------------------------------------
 
   putLlmKey(encrypted: string, now: number): void {

@@ -449,6 +449,54 @@ test('a view-once picture is skipped like a spoiler', async () => {
   }
 })
 
+test('auto mode (empty LLM_MODELS): the model the phone picked is the one that answers', async () => {
+  const s = setup({
+    config: { llmModels: [], llmModel: null },
+    model: 'whatever-the-provider-lists',
+    messages: [message(1, 'Привет')],
+  })
+  try {
+    const reply = await s.service.replies(TOKEN, CHAT, '1')
+    assert.deepEqual(reply.replies, ['Да, вижу.'])
+    assert.equal(s.provider.calls[0].opts.model, 'whatever-the-provider-lists')
+  } finally {
+    s.close()
+  }
+})
+
+test('auto mode with no model picked yet is a clean refusal, not a request without a model', async () => {
+  const s = setup({
+    config: { llmModels: [], llmModel: null },
+    model: '',
+    messages: [message(1, 'Привет')],
+  })
+  try {
+    await assert.rejects(
+      s.service.replies(TOKEN, CHAT, '1'),
+      (err) => err.code === 'llm' && err.status === 502,
+    )
+    assert.equal(s.provider.calls.length, 0)
+    assert.equal(s.event('llm.nomodel').event, 'llm.nomodel')
+  } finally {
+    s.close()
+  }
+})
+
+test('auto mode with no model picked: the voice window call is not sent either', async () => {
+  const s = setup({
+    config: { llmModels: [], llmModel: null },
+    model: '',
+    messages: [message(1, 'Привет')],
+  })
+  try {
+    const window = await s.service.window(TOKEN, CHAT, '1', 'давай завтра в 12')
+    assert.equal(window, null)
+    assert.equal(s.provider.calls.length, 0)
+  } finally {
+    s.close()
+  }
+})
+
 test('the stored claim keeps the picture numbers across a gap', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'teleglass-media-'))
   const file = join(dir, 'db.sqlite')

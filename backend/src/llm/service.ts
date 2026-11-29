@@ -36,6 +36,7 @@ import { hashToken } from '../tokens.js'
 import { raceTimeout } from '../timeout.js'
 import { parseMsk } from '../time.js'
 import { langOf, type PromptLang } from './lang.js'
+import { createModelsClient, type ModelsApi } from './models.js'
 import {
   promptMessages,
   toneOf,
@@ -51,6 +52,7 @@ import {
 } from './prompt.js'
 import {
   createOpenAiClient,
+  dialectOf,
   LlmError,
   type ChatMessage,
   type LlmClient,
@@ -120,7 +122,11 @@ export interface MeetingWindow {
 export interface LlmApi {
   /** Real `/health.llm`: `off` without a key, `error` after a refusal. */
   status(): Health['llm']
-  models(token: string | null): LlmModels
+  /**
+   * The picker's list. Async since v0.9.1: an empty `LLM_MODELS` is answered
+   * from the provider's `/models`, not from `.env`.
+   */
+  models(token: string | null): Promise<LlmModels>
   replies(token: string | null, chatId: string, messageId: string): Promise<LlmReply>
   /** The calendar-aware wave: zero or one option, never an error on screen. */
   calendarReplies(token: string | null, chatId: string, messageId: string): Promise<CalendarReplies>
@@ -186,6 +192,12 @@ export class LlmService implements LlmApi {
     'connected' | 'busyWeek' | 'busyRange' | 'eventsWithin'
   > | null
   private readonly injected: LlmClient | null
+  /** Lazily built `GET /models` client, per base URL and key (its own cache). */
+  private modelsClient: { key: string; api: ModelsApi } | null = null
+  /** The last `GET /models` answer: only for `status()`, which cannot wait. */
+  private discovered: string[] = []
+  /** What the provider said about vision, per model id (v0.9.1). */
+  private visionById = new Map<string, boolean>()
   /** Last provider verdict; `null` = no refusal since the process started. */
   private lastFailure: string | null = null
   /** Requests in flight, keyed by session and chat (`admit`). */
@@ -204,14 +216,28 @@ export class LlmService implements LlmApi {
 
   status(): Health['llm'] {
     if (!this.ready() || this.resolveKey(false) === null) return 'off'
+    // A model that can answer: the configured one, a hand-written list, what
+    // `/models` brought, or the one the phone already chose (which survives a
+    // restart in SQLite). Without any of those a request would be refused, so
+    // `off` is the honest word — but not merely because discovery has not run
+    // yet, which used to hide the reply button from the glasses after restart.
+    if (
+      this.config.llmModel === null &&
+      this.config.llmModels.length === 0 &&
+      this.discovered.length === 0 &&
+      this.db.storedModel() === ''
+    ) {
+      return 'off'
+    }
     return this.lastFailure === null ? 'ok' : 'error'
   }
 
-  models(token: string | null): LlmModels {
-    const list = this.config.llmModels.map((id) => ({
+  async models(token: string | null): Promise<LlmModels> {
+    const ids = await this.modelIds()
+    const list = ids.map((id) => ({
       id,
       label: MODEL_LABELS[id] ?? id,
-      vision: modelSeesImages(id, this.config.llmVisionModels),
+      vision: this.seesImages(id),
     }))
     const sessionId = this.sessionIdOf(token)
     const stored = sessionId ? this.db.getSettings(sessionId)?.llm_model ?? '' : ''
@@ -222,10 +248,84 @@ export class LlmService implements LlmApi {
       list.push({
         id: current,
         label: MODEL_LABELS[current] ?? current,
-        vision: modelSeesImages(current, this.config.llmVisionModels),
+        vision: this.seesImages(current),
       })
     }
     return { models: list, current }
+  }
+
+  /**
+   * Whether a model sees pictures, best fact first: an explicit
+   * `LLM_VISION_MODELS` (the operator's word, replaces everything), then what
+   * the provider said in `GET /models` (`input_modalities`), then the built-in
+   * table. The provider is newer than the table by definition — it is the one
+   * shipping the model.
+   */
+  private seesImages(id: string): boolean {
+    const override = this.config.llmVisionModels
+    if (override.length > 0) return override.includes(id)
+    const fromProvider = this.visionById.get(id)
+    if (fromProvider !== undefined) return fromProvider
+    return modelSeesImages(id, [])
+  }
+
+  /**
+   * The ids the picker gets: `.env` when it names any, the provider's `/models`
+   * otherwise. `LLM_MODEL` is always first — it is the one the deployment was
+   * configured to answer with, and a discovered list must not bury it.
+   */
+  private async modelIds(): Promise<string[]> {
+    const preferred = this.config.llmModel
+    const ordered = (ids: readonly string[]): string[] => {
+      if (preferred === null) return [...ids]
+      return [preferred, ...ids.filter((id) => id !== preferred)]
+    }
+
+    if (this.config.llmModels.length > 0) return ordered(this.config.llmModels)
+
+    const baseUrl = this.baseUrl()
+    // No key means the provider would answer 401: ask nobody, keep the default.
+    const apiKey = this.resolveKey(false)
+    if (baseUrl.length === 0 || apiKey === null) return preferred === null ? [] : [preferred]
+
+    const fetched = await this.modelsApi(baseUrl, apiKey).list()
+    // A failed refresh keeps what we already knew: a provider that hiccuped must
+    // not blind a model that was reported to see pictures, nor turn health off.
+    if (fetched !== null) {
+      this.discovered = fetched.map((model) => model.id)
+      this.visionById = new Map(
+        fetched
+          .filter((model) => model.vision !== null)
+          .map((model) => [model.id, model.vision === true] as const),
+      )
+    }
+    return ordered(this.discovered)
+  }
+
+  /**
+   * Warms the model list at boot. `/health` and "does this model see pictures"
+   * must not wait for someone to open the phone's settings screen: after a
+   * restart the first reply would otherwise skip its pictures and the glasses
+   * would see `llm: off` until the picker was opened.
+   */
+  async warm(): Promise<void> {
+    try {
+      await this.modelIds()
+    } catch {
+      // `modelIds` does not throw; this is belt and braces for an injected client.
+    }
+  }
+
+  /** One client per base URL and key: the 10-minute cache lives inside it. */
+  private modelsApi(baseUrl: string, apiKey: string): ModelsApi {
+    const key = `${baseUrl}\u0000${apiKey}`
+    if (this.modelsClient?.key !== key) {
+      this.modelsClient = {
+        key,
+        api: createModelsClient(baseUrl, apiKey, { log: this.log }),
+      }
+    }
+    return this.modelsClient.api
   }
 
   async replies(token: string | null, chatId: string, messageId: string): Promise<LlmReply> {
@@ -293,6 +393,12 @@ export class LlmService implements LlmApi {
     if (apiKey === null) throw new ContractError('llm', 502)
 
     const prepared = await this.prepare(token, sessionId, chatId, messageId, started)
+    // In auto mode the model is whatever the phone picked; an empty one means
+    // nobody has picked yet, and a request without a model is a 400 at best.
+    if (prepared.model.length === 0) {
+      this.log.warn('llm.nomodel', {})
+      throw new ContractError('llm', 502)
+    }
     const cached = this.db.getLlmCache(prepared.cacheKey, started - CACHE_TTL_MS)
     if (cached) {
       // A hit is a real answer: the provider may have failed a minute ago, but
@@ -311,7 +417,8 @@ export class LlmService implements LlmApi {
       return { ...cached, calendar: claim?.calendar ?? null }
     }
 
-    const client = this.injected ?? createOpenAiClient(this.baseUrl(), apiKey)
+    const client =
+      this.injected ?? createOpenAiClient(this.baseUrl(), apiKey, dialectOf(this.config))
     let completion: LlmCompletion | null = null
     let answer: LlmReply | null = null
     // A prompt that lost its pictures (the provider refused the blocks): the
@@ -452,7 +559,8 @@ export class LlmService implements LlmApi {
       },
     ]
 
-    const client = this.injected ?? createOpenAiClient(this.baseUrl(), apiKey)
+    const client =
+      this.injected ?? createOpenAiClient(this.baseUrl(), apiKey, dialectOf(this.config))
     let completion: LlmCompletion
     try {
       completion = await client.complete(messages, {
@@ -507,6 +615,9 @@ export class LlmService implements LlmApi {
     if (said.length === 0) return null
 
     const model = this.modelOf(this.db.getSettings(sessionId)?.llm_model)
+    // Auto mode before anything was picked: a request with an empty model is a
+    // guaranteed 400 and a wasted round trip on every sent reply (v0.9.1).
+    if (model.length === 0) return null
     const messages: ChatMessage[] = [
       { role: 'system', content: windowSystem(nowLine(started)) },
       {
@@ -515,7 +626,8 @@ export class LlmService implements LlmApi {
       },
     ]
 
-    const client = this.injected ?? createOpenAiClient(this.baseUrl(), apiKey)
+    const client =
+      this.injected ?? createOpenAiClient(this.baseUrl(), apiKey, dialectOf(this.config))
     let completion: LlmCompletion
     try {
       completion = await client.complete(messages, {
@@ -600,7 +712,7 @@ export class LlmService implements LlmApi {
 
     // Pictures: only the last MAX_MEDIA_IMAGES of the window, and only when the
     // person asked for them *and* the chosen model can see.
-    const sees = settings?.media === true && modelSeesImages(model, this.config.llmVisionModels)
+    const sees = settings?.media === true && this.seesImages(model)
     const pictures = sees
       ? transcript.filter((message) => message.photo === true || message.sticker === true)
       : []
@@ -757,7 +869,10 @@ export class LlmService implements LlmApi {
   // ---- internals ----------------------------------------------------------
 
   private configured(): boolean {
-    return this.baseUrl().length > 0 && this.config.llmModel !== null
+    // `LLM_MODEL` may be empty on purpose: with an empty `LLM_MODELS` the list
+    // comes from the provider and the phone picks one (v0.9.1). The model is
+    // checked per request instead — see `firstWave`.
+    return this.baseUrl().length > 0
   }
 
   private ready(): boolean {
@@ -786,7 +901,14 @@ export class LlmService implements LlmApi {
 
   private modelOf(stored: string | null | undefined): string {
     if (stored && this.config.llmModels.includes(stored)) return stored
-    return this.config.llmModel ?? this.config.llmModels[0] ?? ''
+    // Auto mode (empty `LLM_MODELS`): the phone's choice is honoured, but only
+    // if the provider knows it (or before anything is known). A stale default
+    // like `deepseek-flash` on a non-DeepSeek endpoint used to be sent as is —
+    // and every reply was a 400 until someone opened the settings screen.
+    if (stored && this.config.llmModels.length === 0 && stored.length <= 64) {
+      if (this.discovered.length === 0 || this.discovered.includes(stored)) return stored
+    }
+    return this.config.llmModel ?? this.discovered[0] ?? this.config.llmModels[0] ?? ''
   }
 
   private sessionIdOf(token: string | null): string | null {

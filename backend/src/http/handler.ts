@@ -252,8 +252,13 @@ async function dispatch(
       return json(200, await deps.stt.transcribe(token, audio, format))
     }
 
-    case 'GET /llm/models':
-      return json(200, deps.llm.models(token))
+    case 'GET /llm/models': {
+      // The list is not free any more: an empty `LLM_MODELS` makes the backend
+      // call the provider with our key, so an unauthenticated request must not
+      // be able to spend that call (v0.9.1).
+      if (!token) throw new ContractError('unknown', 401)
+      return json(200, await deps.llm.models(token))
+    }
 
     case 'POST /llm/replies': {
       const body = parseJson(request.body)

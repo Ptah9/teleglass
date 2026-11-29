@@ -38,10 +38,23 @@ export interface Config {
   llmApiKey: string | null
   /** Model used when the phone has not chosen one (or chose an unknown id). */
   llmModel: string | null
-  /** Models offered to T3, in `.env` order. */
+  /**
+   * Models offered to T3, in `.env` order. Empty means "ask the provider's
+   * `/models`" (v0.9.1) — the list is not a `.env`-only thing any more.
+   */
   llmModels: string[]
   /** `LLM_VISION_MODELS`; empty means the table in `llm/vision.ts`. */
   llmVisionModels: string[]
+  /**
+   * Request dialect of the endpoint. The defaults are DeepSeek's and reproduce
+   * the pre-0.9.1 body byte for byte; another provider sets one variable at a
+   * time instead of needing a code change.
+   */
+  llmThinking: 'deepseek' | 'none'
+  /** `LLM_JSON_MODE`: `json` sends `response_format`, `none` does not. */
+  llmJsonMode: boolean
+  /** `LLM_TOKENS_FIELD`: new OpenAI models prefer `max_completion_tokens`. */
+  llmTokensField: 'max_tokens' | 'max_completion_tokens'
   /** Local whisper.cpp server; audio never leaves the machine. */
   whisperUrl: string
   /** `ggml-small.bin`; missing model is `502 stt`, not a crash. */
@@ -98,7 +111,10 @@ export function parseConfig(env: NodeJS.ProcessEnv = process.env): Config {
     .filter((value) => value.length > 0 && value.length <= 64)
     .slice(0, 20)
   const llmModel = emptyToNull(env.LLM_MODEL) ?? llmModels[0] ?? null
-  if (llmModel && !llmModels.includes(llmModel)) llmModels.unshift(llmModel)
+  // `LLM_MODEL` is NOT pushed into the list (v0.9.1): an empty `LLM_MODELS`
+  // means "ask the provider for the list", and the default model is put first
+  // by the service (`ordered`), so it still shows up in the picker. Pushing it
+  // here made every `.env` look like it had a hand-written list.
 
   // Which models see images. Empty is the documented table (`llm/vision.ts`),
   // not "nobody": a missing variable must not silently switch the feature off.
@@ -107,6 +123,16 @@ export function parseConfig(env: NodeJS.ProcessEnv = process.env): Config {
     .map((value) => value.trim())
     .filter((value) => value.length > 0 && value.length <= 64)
     .slice(0, 20)
+
+  // Dialect of the endpoint (v0.9.1). An unknown or empty value is the default,
+  // not an error: a typo in `.env` must not stop the backend from starting.
+  const llmThinking = oneOf(env.LLM_THINKING, ['deepseek', 'none'] as const, 'deepseek')
+  const llmJsonMode = oneOf(env.LLM_JSON_MODE, ['json', 'none'] as const, 'json') === 'json'
+  const llmTokensField = oneOf(
+    env.LLM_TOKENS_FIELD,
+    ['max_tokens', 'max_completion_tokens'] as const,
+    'max_tokens',
+  )
 
   const whisperUrl = (emptyToNull(env.WHISPER_URL) ?? 'http://127.0.0.1:8081').replace(/\/+$/, '')
   if (!/^https?:\/\//i.test(whisperUrl)) {
@@ -133,6 +159,9 @@ export function parseConfig(env: NodeJS.ProcessEnv = process.env): Config {
     llmModel,
     llmModels,
     llmVisionModels,
+    llmThinking,
+    llmJsonMode,
+    llmTokensField,
     whisperUrl,
     whisperModel,
     googleClientId: emptyToNull(env.GOOGLE_CLIENT_ID),
@@ -180,6 +209,16 @@ function require(env: NodeJS.ProcessEnv, key: string): string {
     throw new Error(`${key} is required (see app/.env)`)
   }
   return value
+}
+
+/** A value from a closed set, or the fallback for empty/unknown input. */
+function oneOf<T extends string>(
+  value: string | undefined,
+  allowed: readonly T[],
+  fallback: T,
+): T {
+  const normalized = (value ?? '').trim().toLowerCase()
+  return (allowed as readonly string[]).includes(normalized) ? (normalized as T) : fallback
 }
 
 function isTruthy(value: string | undefined): boolean {

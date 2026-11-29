@@ -611,6 +611,32 @@ test('the T3 key wins over the env key and the request carries the provider swit
   }
 })
 
+test('a dialect of none sends no thinking and no response_format', async () => {
+  const provider = await jsonProvider([answer])
+  const s = setup({
+    config: {
+      llmBaseUrl: provider.url,
+      llmThinking: 'none',
+      llmJsonMode: false,
+      llmTokensField: 'max_completion_tokens',
+    },
+    messages: [message(1, 'Привет')],
+  })
+  try {
+    await s.service.replies(TOKEN, 'user:1', '1')
+    const body = provider.calls[0].body
+    // Exactly the fields a strict gateway accepts; the cap moved to the other name.
+    assert.equal('thinking' in body, false)
+    assert.equal('response_format' in body, false)
+    assert.equal('max_tokens' in body, false)
+    assert.equal(body.max_completion_tokens, 400)
+    assert.equal(body.model, 'deepseek-flash')
+  } finally {
+    provider.close()
+    s.close()
+  }
+})
+
 test('a provider that never answers aborts at the timeout', { timeout: 5000 }, async () => {
   const server = await listen(() => {})
   const client = createOpenAiClient(server.url, 'key')

@@ -226,7 +226,8 @@ field is cleared immediately, and nothing about the key lands in `localStorage`.
 The backend keeps it AES-256-GCM-encrypted (the same key as the Telegram
 session) and never returns it. A key saved from T3 wins over `LLM_API_KEY` in
 `app/.env`; without either, `/api/health` says `llm: "off"` and no request is
-made. Provider, model and the model list are `.env` only:
+made. The provider, the default model and an optional model list come from
+`.env`:
 
 ```
 LLM_BASE_URL=https://api.deepseek.com
@@ -234,6 +235,47 @@ LLM_API_KEY=...
 LLM_MODEL=deepseek-flash
 LLM_MODELS=deepseek-flash,deepseek-v4-pro
 ```
+
+The body is not DeepSeek-only any more. Three variables describe the endpoint's
+dialect; their defaults are DeepSeek's and send exactly the same request as
+before, so a `.env` written for DeepSeek needs none of them:
+
+```
+# deepseek (default) | none
+LLM_THINKING=deepseek
+# json (default) | none
+LLM_JSON_MODE=json
+# max_tokens (default) | max_completion_tokens
+LLM_TOKENS_FIELD=max_tokens
+```
+
+- `LLM_THINKING` — `deepseek` (default) sends `thinking: {"type":"disabled"}`,
+  a DeepSeek field; `none` leaves it out for a stricter gateway that answers
+  `400` to unknown keys;
+- `LLM_JSON_MODE` — `json` (default) sends
+  `response_format: {"type":"json_object"}`; `none` leaves it out, and the
+  answer is parsed and validated the same way;
+- `LLM_TOKENS_FIELD` — `max_tokens` (default) or `max_completion_tokens`, the
+  field the newer OpenAI models expect for the same 400-token cap.
+
+An empty or unknown value falls back to the default. On start the backend logs
+one `llm.dialect` line with these three and the model source, so the mode the
+process came up in is visible without a failed request.
+
+`LLM_MODELS` empty means autoload: the backend asks the endpoint's
+`GET {LLM_BASE_URL}/models` (four-second timeout, cached ten minutes) and offers
+what it finds; both `{data:[{id}]}` (OpenAI) and `{models:[{id}]}` are read.
+`LLM_MODEL`, when set, stays first in the list. If the provider does not answer,
+the list is empty, and `/api/llm/models` also says `[]` — the phone keeps its
+own fallback. `LLM_MODEL` is optional: with an empty `LLM_MODELS` the model the
+phone picked from the discovered list is the one that answers, and a request
+made before anything was picked is refused (`502 llm`) instead of being sent
+without a model. `/api/health` stays `off` only while no model is known at all
+(no `LLM_MODEL`, nothing discovered, nothing chosen yet). Which models see
+pictures is not probed (a probe costs money and can lie): an explicit
+`LLM_VISION_MODELS` wins, then the provider's own `input_modalities` from
+`GET /models` (`"image"` present — it sees), and the table in
+`backend/src/llm/vision.ts` is the fallback for providers that say nothing.
 
 Google Calendar needs its own OAuth client, also in `app/.env`:
 
