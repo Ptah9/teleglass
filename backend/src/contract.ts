@@ -133,6 +133,23 @@ export interface SettingsPayload {
   tone: string
   selectedChats: string[] | null
   llmModel: string
+  /** How eagerly the glasses warm reply options (v0.8.5). */
+  prefetch: PrefetchMode
+}
+
+/**
+ * `off` — options are generated only when a message is opened; `normal` — the
+ * newest unread message of every chat; `full` — every unread message at once.
+ */
+export type PrefetchMode = 'off' | 'normal' | 'full'
+
+/**
+ * Any value that is not a mode is `normal`: an older phone does not send the
+ * field at all, and a hand-written request must not leave the setting in a state
+ * no screen can show.
+ */
+export function asPrefetchMode(value: unknown): PrefetchMode {
+  return value === 'off' || value === 'full' ? value : 'normal'
 }
 
 export interface LinkState {

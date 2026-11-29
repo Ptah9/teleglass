@@ -84,6 +84,7 @@ function setup(options = {}) {
       tone: options.tone ?? 'short',
       selectedChats: null,
       llmModel: options.model ?? 'deepseek-flash',
+      prefetch: 'normal',
     },
     1,
   )
@@ -435,7 +436,14 @@ test('the same message is served from the cache, the tone makes another key', as
 
     s.db.putSettings(
       's1',
-      { lang: 'ru', quickReply: '', tone: 'warm', selectedChats: null, llmModel: 'deepseek-flash' },
+      {
+        lang: 'ru',
+        quickReply: '',
+        tone: 'warm',
+        selectedChats: null,
+        llmModel: 'deepseek-flash',
+        prefetch: 'normal',
+      },
       2,
     )
     await s.service.replies(TOKEN, 'user:1', '1')
@@ -689,14 +697,14 @@ test('a successful call drops yesterday\'s cache and claim, not only its own', a
   }
 })
 
-test('the reply endpoint admits twenty a minute per session', async () => {
+test('the reply endpoint admits sixty a minute per session', async () => {
   const client = clientOf([answer])
   const s = setup({ messages: [message(1, 'Привет')], client })
   const realNow = Date.now
   let now = realNow()
   Date.now = () => now
   try {
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 60; i++) {
       // A missing message id is a 404 after the slot is taken: the budget is
       // spent the same way a real request spends it.
       await assert.rejects(
@@ -708,7 +716,7 @@ test('the reply endpoint admits twenty a minute per session', async () => {
       s.service.replies(TOKEN, 'user:1', '1'),
       (err) => err instanceof ContractError && err.code === 'llm' && err.status === 429,
     )
-    // The window is one minute, not twenty forever: a minute later the budget
+    // The window is one minute, not sixty forever: a minute later the budget
     // is fresh. Without moving the clock this test would pass even if it never ran out.
     now += 61_000
     await assert.rejects(

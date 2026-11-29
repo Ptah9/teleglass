@@ -8,6 +8,11 @@
  * file. Changing a shape here means the backend has to change with it.
  */
 
+import type { PrefetchMode } from '../state/types'
+
+/** The mode is the app's own value; the contract only carries it. */
+export type { PrefetchMode }
+
 /** Where a step lives. `connected` is the only state that unlocks the tabs. */
 export type AuthState =
   | { step: 'idle' }
@@ -178,7 +183,9 @@ export interface Api {
     tone: string
     selectedChats: string[] | null
     llmModel: string
-  }): Promise<void>
+    /** How eagerly the glasses warm reply options (v0.8.5). */
+    prefetch: PrefetchMode
+  }): Promise<{ prefetch: PrefetchMode }>
   /**
    * Sends the LLM API key to the backend, which is the only place it is kept.
    * The WebView never stores it: the field is cleared after this call.

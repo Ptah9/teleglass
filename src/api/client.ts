@@ -13,6 +13,7 @@ import {
   type LlmModels,
   type LlmReply,
   type MessageSummary,
+  type PrefetchMode,
   type Transcript,
 } from './types'
 
@@ -251,6 +252,11 @@ function asLevel(value: unknown): Health['backend'] {
   return value === 'ok' || value === 'off' || value === 'error' ? value : 'error'
 }
 
+/** Any value the backend did not store as a mode is `normal` (contract). */
+function asPrefetchMode(value: unknown): PrefetchMode {
+  return value === 'off' || value === 'full' ? value : 'normal'
+}
+
 export function createRealApi(base: string): Api {
   return {
     demo: false,
@@ -433,7 +439,15 @@ export function createRealApi(base: string): Api {
     },
 
     async putSettings(payload) {
-      await request(base, '/settings', { method: 'PUT', body: JSON.stringify(payload) })
+      const body = await request<unknown>(base, '/settings', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      })
+      // The backend echoes what it stored (an unknown mode lands as `normal`).
+      // The phone keeps its own value; the echo is the contract for a client
+      // that wants to know whether it was normalised.
+      const raw = body && typeof body === 'object' ? (body as Record<string, unknown>) : {}
+      return { prefetch: asPrefetchMode(raw.prefetch) }
     },
 
     async setLlmKey(apiKey) {

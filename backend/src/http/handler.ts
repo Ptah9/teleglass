@@ -10,6 +10,7 @@
 
 import {
   ContractError,
+  asPrefetchMode,
   type AuthErrorCode,
   type SettingsPayload,
 } from '../contract.js'
@@ -213,7 +214,10 @@ async function dispatch(
       const body = parseJson(request.body)
       const payload = readSettings(body)
       await deps.auth.putSettings(token, payload)
-      return json(200, { ok: true })
+      // The answer echoes the mode the backend will actually use: an unknown
+      // value (an older phone that does not send the field at all) lands as
+      // `normal`, and the phone can tell that it was normalised.
+      return json(200, { ok: true, prefetch: payload.prefetch })
     }
 
     case 'POST /llm/key': {
@@ -481,6 +485,9 @@ function readSettings(body: Record<string, unknown>): SettingsPayload {
   const quickReply = requireString(body, 'quickReply')
   const tone = requireString(body, 'tone')
   const llmModel = requireString(body, 'llmModel')
+  // Not a string value the screen offers: `normal` is the safe default, and a
+  // missing field is exactly what an older phone sends (task v0.8.5 §4).
+  const prefetch = asPrefetchMode(body.prefetch)
 
   if (lang.length > 8 || quickReply.length > 200 || tone.length > 40 || llmModel.length > 64) {
     throw new ContractError('unknown')
@@ -488,7 +495,7 @@ function readSettings(body: Record<string, unknown>): SettingsPayload {
 
   const selectedChats = body.selectedChats
   if (selectedChats === null) {
-    return { lang, quickReply, tone, selectedChats: null, llmModel }
+    return { lang, quickReply, tone, selectedChats: null, llmModel, prefetch }
   }
   if (!Array.isArray(selectedChats) || selectedChats.length > 200) {
     throw new ContractError('unknown')
@@ -500,5 +507,5 @@ function readSettings(body: Record<string, unknown>): SettingsPayload {
     }
     chats.push(id)
   }
-  return { lang, quickReply, tone, selectedChats: chats, llmModel }
+  return { lang, quickReply, tone, selectedChats: chats, llmModel, prefetch }
 }

@@ -45,6 +45,7 @@ export function initialState(): AppState {
     selChat: 0,
     quickReplyText: MOCK_QUICK_REPLY,
     selectedChats: null,
+    prefetch: 'normal',
     backendDown: false,
     telegramConnected: true,
     phoneRead: null,

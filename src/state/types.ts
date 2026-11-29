@@ -9,6 +9,13 @@
 export type Lang = 'en' | 'ru'
 
 /**
+ * How eagerly the glasses warm reply options (v0.8.5, phone setting):
+ * `off` — only when a message is opened, `normal` — the newest unread message
+ * of every chat, `full` — every unread message at once.
+ */
+export type PrefetchMode = 'off' | 'normal' | 'full'
+
+/**
  * Gestures as the logic sees them.
  * On the glasses an up/down swipe arrives as SCROLL_TOP_EVENT / SCROLL_BOTTOM_EVENT —
  * the only "swipe" events the firmware provides.
@@ -345,6 +352,11 @@ export interface AppState {
    * reply and the paging all read the same subset.
    */
   selectedChats: string[] | null
+  /**
+   * How eagerly reply options are generated ahead of the tap (T3 setting).
+   * `normal` is the default: an older stored blob or a demo has no mode.
+   */
+  prefetch: PrefetchMode
   /** Demo lever: "backend not responding". Toggled from the context menu. */
   backendDown: boolean
   /**

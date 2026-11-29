@@ -11,6 +11,7 @@ import {
   type LinkStatus,
   type LlmModels,
   type MessageSummary,
+  type PrefetchMode,
 } from './types'
 
 /**
@@ -321,9 +322,11 @@ export function createDemoApi(options: DemoApiOptions = {}): Api {
       for (const message of chat.messages) demoRead[message.id] = true
     },
 
-    async putSettings(): Promise<void> {
+    async putSettings(): Promise<{ prefetch: PrefetchMode }> {
       // Nothing to mirror: the glasses read the same WebView state directly.
+      // The demo has no store, so its honest answer is the default mode.
       await sleep(80)
+      return { prefetch: 'normal' }
     },
 
     async setLlmKey(): Promise<void> {

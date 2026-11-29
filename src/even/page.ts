@@ -20,6 +20,7 @@ import type {
   Lang,
   MockChat,
   MockMessage,
+  PrefetchMode,
 } from '../state/types'
 import * as LINES from '../state/limits'
 import { lineCount } from '../state/wrap'
@@ -51,12 +52,29 @@ const SWIPE_COOLDOWN = 250
 const TICK_MS = 200
 /** The microphone indicator is redrawn at most 5 times per second. */
 const AUDIO_RENDER_MS = 200
+/**
+ * Background warming of reply options (v0.8.5): the options are generated when
+ * the message arrives, not when it is first opened on the glasses.
+ *
+ * `normal` warms the newest unread message of a chat, two requests at a time;
+ * `full` every unread message, three at a time, one request per chat in flight
+ * (the backend's own rule). There is no per-minute budget: DeepSeek allows 2500
+ * concurrent, the 60/min is our own guard against a runaway loop, not a
+ * provider limit. The counter covers every call the page starts — a tap, a
+ * calendar wave, a prefetch — and only the prefetch pauses on it.
+ */
+const PREFETCH_AT_ONCE = 2
+const PREFETCH_AT_ONCE_FULL = 3
+const LLM_PER_MIN = 60
+const LLM_WINDOW_MS = 60_000
 
 export interface GlassesSettings {
   lang: Lang
   quickReply: string
   telegramConnected: boolean
   selectedChats: string[] | null
+  /** How eagerly reply options are warmed; `normal` when the phone has none. */
+  prefetch: PrefetchMode
   /** Backend has an LLM key: REPLIES may ask for options. */
   llmConfigured: boolean
 }
@@ -79,6 +97,12 @@ export interface Page {
   /** REPLIES opened on a real message and needs options from the backend. */
   onReplies(cb: ((chatId: string, messageId: string) => void) | null): void
   /**
+   * Options for a message nobody has opened yet: the page collects the
+   * candidates and keeps the limits, the WebView asks the backend and answers
+   * with `applyReplies` — the same path a tap on REPLIES takes.
+   */
+  onPrefetchReplies(cb: ((chatId: string, messageId: string) => void) | null): void
+  /**
    * The LLM answered (or refused): options for one message, `null` = failed.
    * The calendar claim travels with the answer; the WebView decides whether to
    * ask for the second wave. `retry` marks a failure that is not an answer
@@ -92,6 +116,12 @@ export interface Page {
   ): void
   /** The calendar-aware wave: zero or one more option, appended. */
   applyCalendarReplies(chatId: string, messageId: string, replies: string[]): void
+  /**
+   * REPLIES shows options that arrived without the calendar: the second wave is
+   * asked here, and only here. The prefetch never asks for it (task v0.8.5:
+   * preloading it would double the spend for messages nobody opened).
+   */
+  onCalendarReplies(cb: ((chatId: string, messageId: string) => void) | null): void
   /**
    * The meeting confirmation was tapped: the WebView inserts the event from the
    * window the first LLM answer named. `title` is built here (`event.title`)
@@ -202,6 +232,10 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
   let refreshHandler: (() => void) | null = null
   /** Set by the WebView: it fetches LLM options, the page shows the skeleton. */
   let replyHandler: ((chatId: string, messageId: string) => void) | null = null
+  /** Set by the WebView: it fetches options for a message nobody opened. */
+  let prefetchHandler: ((chatId: string, messageId: string) => void) | null = null
+  /** Set by the WebView: it fetches the calendar-aware second wave. */
+  let calendarHandler: ((chatId: string, messageId: string) => void) | null = null
   /** Set by the WebView: it owns `sendReply`, the page shows SENDING. */
   let sendHandler:
     | ((chatId: string, messageId: string, text: string, mode: 'reply' | 'quick') => void)
@@ -233,6 +267,29 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
     | null = null
   /** Requests already sent, so a tick does not ask twice for one message. */
   const repliesInFlight = new Set<string>()
+  /** Candidates waiting for a free slot, in the order they were collected. */
+  const prefetchQueue: { chatId: string; messageId: string }[] = []
+  /** Messages the prefetch asked about in this session (no second attempt). */
+  const prefetchTried = new Set<string>()
+  /** Prefetch requests on the wire: the two-slot limit counts these. */
+  const prefetchInFlight = new Set<string>()
+  /** Chats with a prefetch on the wire: the backend admits one per chat. */
+  const prefetchChats = new Set<string>()
+  /**
+   * Every LLM call the page started (a tap, a calendar wave, a prefetch), so
+   * the prefetch can pause before it turns into a queue of its own.
+   */
+  let llmIssued: number[] = []
+  /** The timer that reopens the queue when the minute's ceiling frees up. */
+  let prefetchTimer: number | null = null
+  /**
+   * Flood control (429) or a lost network on a background request: nothing is
+   * asked until the feed arrives again. A tap on REPLIES is not affected — it
+   * is the person's own request and it shows its own screen.
+   */
+  let prefetchBlocked = false
+  /** Messages whose calendar wave was already asked for. */
+  const calendarTried = new Set<string>()
   /** Sends in flight, keyed by `chatId#messageId`: the clock must not resolve them. */
   const sendsInFlight = new Set<string>()
   /** Meeting inserts in flight, same key: one attempt per message. */
@@ -428,6 +485,7 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
     maybeRequestVoice()
     maybeRequestEvent()
     maybeRequestIncomingTranscript()
+    maybeRequestCalendarReplies()
   }
 
   /**
@@ -492,7 +550,141 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
     const key = `${scr.chatId}#${msg.remoteId}`
     if (repliesInFlight.has(key)) return
     repliesInFlight.add(key)
+    noteLlmRequest(Date.now())
     replyHandler(scr.chatId, msg.remoteId)
+  }
+
+  /**
+   * The calendar-aware second wave belongs to the open message, not to the
+   * message's arrival: it is asked once, when REPLIES shows options that came
+   * without it. Without this hook a prefetched message would never get it —
+   * its first wave is already there, so no request would ever open the door.
+   */
+  function maybeRequestCalendarReplies(): void {
+    const scr = s.screen
+    if (scr.kind !== 'replies') return
+    const chat = chatById(s, scr.chatId)
+    const msg = chat ? unreadMsgs(chat, s.read)[scr.msgIndex] : undefined
+    // The first wave is still on its way: the window is not known yet.
+    if (!msg?.remoteId || !msg.calendar || msg.replies.length === 0) return
+    const key = `${scr.chatId}#${msg.remoteId}`
+    if (calendarTried.has(key) || calendarHandler === null) return
+    calendarTried.add(key)
+    noteLlmRequest(Date.now())
+    calendarHandler(scr.chatId, msg.remoteId)
+  }
+
+  /**
+   * Who is worth warming. `normal`: the newest unread message of every chat the
+   * phone allowed — paging back is rare, and its older messages would be paid
+   * for and never opened. `full`: every unread message, newest first. One
+   * attempt per message per session, so a refusal (no key, a broken message)
+   * does not come back on every refresh.
+   */
+  function prefetchCandidates(): { chatId: string; messageId: string }[] {
+    if (!s.telegramConnected || !s.llmConfigured || s.feedStatus !== 'ready') return []
+    // The phone's list is the only filter (T1). The 20-row screen limit is not:
+    // a chat below the fold still becomes reachable once the rows above are read.
+    const allowed = s.selectedChats === null ? null : new Set(s.selectedChats)
+    const every = s.prefetch === 'full'
+    const out: { chatId: string; messageId: string }[] = []
+    for (const chat of s.chats) {
+      if (allowed !== null && !allowed.has(chat.id)) continue
+      const messages = unreadMsgs(chat, s.read)
+      const wanted = every ? [...messages].reverse() : messages.slice(-1)
+      for (const message of wanted) {
+        if (!message.remoteId) continue
+        // Settled by an answer or already being asked for: not a candidate.
+        if (message.replies.length > 0 || message.repliesPending || message.repliesReady) continue
+        const key = `${chat.id}#${message.remoteId}`
+        if (prefetchTried.has(key) || repliesInFlight.has(key)) continue
+        out.push({ chatId: chat.id, messageId: message.remoteId })
+      }
+    }
+    return out
+  }
+
+  /** The feed arrived or the app came back: collect what is new and start. */
+  function enqueuePrefetch(): void {
+    if (prefetchHandler === null || prefetchBlocked) return
+    // The queue is rebuilt, not appended: the mode, the chat list and the read
+    // map all change what is worth warming, and a request already on the wire is
+    // tracked by `repliesInFlight`/`prefetchTried`, not by the queue.
+    prefetchQueue.length = 0
+    if (s.prefetch === 'off') return
+    prefetchQueue.push(...prefetchCandidates())
+    pumpPrefetch()
+  }
+
+  /**
+   * The state moved between collecting a candidate and its turn: the chat was
+   * read, answered, left the list, or the message got its options from a tap.
+   * Then the request is not worth the budget.
+   */
+  function prefetchWanted(chatId: string, messageId: string): boolean {
+    if (!s.telegramConnected || !s.llmConfigured || s.feedStatus !== 'ready') return false
+    if (s.selectedChats !== null && !s.selectedChats.includes(chatId)) return false
+    const chat = chatById(s, chatId)
+    const message = chat?.messages.find((item) => (item.remoteId ?? item.id) === messageId)
+    if (!message || s.read[message.id]) return false
+    return message.replies.length === 0 && !message.repliesPending && !message.repliesReady
+  }
+
+  /** Every LLM call the page starts, so the shared 60-a-minute ceiling holds. */
+  function noteLlmRequest(now: number): void {
+    // Trimmed here as well as in the pump: with the prefetch off nothing else
+    // visits the ledger, and the page lives for the whole WebView session.
+    llmIssued = llmIssued.filter((at) => now - at < LLM_WINDOW_MS)
+    llmIssued.push(now)
+  }
+
+  /**
+   * The minute is rolling, not a fixed counter: sixty calls at 12:00 must not
+   * let sixty more through at 12:01:00.001. When the ceiling is reached the
+   * rest waits for the oldest slot to clear instead of being thrown away.
+   */
+  function pumpPrefetch(): void {
+    const handler = prefetchHandler
+    if (handler === null || prefetchBlocked || s.prefetch === 'off') return
+    const slots = s.prefetch === 'full' ? PREFETCH_AT_ONCE_FULL : PREFETCH_AT_ONCE
+    // One pass over the queue: a message whose chat is busy goes to the back
+    // once, it is not dropped and not retried in a spin.
+    let scan = prefetchQueue.length
+    while (prefetchInFlight.size < slots && prefetchQueue.length > 0 && scan > 0) {
+      scan--
+      const now = Date.now()
+      llmIssued = llmIssued.filter((at) => now - at < LLM_WINDOW_MS)
+      if (llmIssued.length >= LLM_PER_MIN) {
+        if (prefetchTimer === null) {
+          const wait = LLM_WINDOW_MS - (now - llmIssued[0]) + 50
+          prefetchTimer = window.setTimeout(() => {
+            prefetchTimer = null
+            pumpPrefetch()
+          }, Math.max(1_000, wait))
+        }
+        return
+      }
+      const item = prefetchQueue.shift()
+      if (!item) return
+      const key = `${item.chatId}#${item.messageId}`
+      // The backend admits one request per chat: a second message of the same
+      // chat would be answered with 429 and silence the whole queue.
+      if (prefetchChats.has(item.chatId)) {
+        prefetchQueue.push(item)
+        continue
+      }
+      // The tap on REPLIES may have reached the backend first: one request.
+      if (prefetchTried.has(key) || repliesInFlight.has(key)) continue
+      if (!prefetchWanted(item.chatId, item.messageId)) continue
+      prefetchTried.add(key)
+      // The same set as the tap path: opening the message while the background
+      // request runs must not start a second one (task v0.8.5 §6).
+      repliesInFlight.add(key)
+      prefetchInFlight.add(key)
+      prefetchChats.add(item.chatId)
+      noteLlmRequest(now)
+      handler(item.chatId, item.messageId)
+    }
   }
 
   /**
@@ -823,6 +1015,9 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
         if (s.screen.kind === 'listening' && s.screen.phase !== 'recognizing') void openMic()
         // The glasses were off the head: unread may have arrived meanwhile.
         if (s.telegramConnected) refreshHandler?.()
+        // The feed is on its way, but a candidate may already be known from a
+        // snapshot that this foreground did not change.
+        enqueuePrefetch()
         return
       default:
         apply(e)
@@ -838,6 +1033,9 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
    */
   function applySettings(v: GlassesSettings): void {
     publish(mergeSettings(s, v))
+    // The LLM may have just become reachable (a key saved in T3) or the phone
+    // may have allowed more chats: both change who is worth warming now.
+    enqueuePrefetch()
   }
 
   /**
@@ -847,6 +1045,10 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
    */
   function applyChats(status: FeedStatus, chats: MockChat[] | null, merge = false): void {
     publish(reduce(s, { type: 'feed', status, chats, merge }))
+    // A new feed is the moment to warm the options — and the end of a 429
+    // pause: the queue is rebuilt from what the snapshot says now.
+    prefetchBlocked = false
+    enqueuePrefetch()
   }
 
   function onRefresh(cb: (() => void) | null): void {
@@ -855,6 +1057,18 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
 
   function onReplies(cb: ((chatId: string, messageId: string) => void) | null): void {
     replyHandler = cb
+  }
+
+  function onPrefetchReplies(cb: ((chatId: string, messageId: string) => void) | null): void {
+    prefetchHandler = cb
+    // A handler that arrives after the feed still gets the candidates.
+    if (cb !== null) enqueuePrefetch()
+  }
+
+  function onCalendarReplies(cb: ((chatId: string, messageId: string) => void) | null): void {
+    calendarHandler = cb
+    // The message may already be on screen with its options.
+    if (cb !== null) maybeRequestCalendarReplies()
   }
 
   function applyReplies(
@@ -867,7 +1081,32 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
     } | null,
     retry = false,
   ): void {
-    repliesInFlight.delete(`${chatId}#${messageId}`)
+    const key = `${chatId}#${messageId}`
+    const prefetched = prefetchInFlight.delete(key)
+    if (prefetched) prefetchChats.delete(chatId)
+    repliesInFlight.delete(key)
+    // A background request that hit flood control (429) or lost the network
+    // stops the warming until the next feed; nothing is shown for it, because
+    // there may be no screen for this message at all.
+    if (prefetched && result === null && retry) blockPrefetch()
+    try {
+      applyRepliesData(chatId, messageId, result, retry)
+    } finally {
+      // The slot is free again: the queue may have work that waited for it.
+      if (prefetched) pumpPrefetch()
+    }
+  }
+
+  function applyRepliesData(
+    chatId: string,
+    messageId: string,
+    result: {
+      summary: string
+      replies: string[]
+      calendar: { from: string; to: string } | null
+    } | null,
+    retry: boolean,
+  ): void {
     const ok = result !== null && result.replies.length > 0
     const next = reduce(s, {
       type: 'llmReplies',
@@ -899,6 +1138,12 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
       return
     }
     publish(next)
+  }
+
+  /** Stop warming until the next feed: the backend asked us to back off. */
+  function blockPrefetch(): void {
+    prefetchBlocked = true
+    prefetchQueue.length = 0
   }
 
   /** The second wave lands after the first options are already on screen. */
@@ -1062,8 +1307,10 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
     applyChats,
     onRefresh,
     onReplies,
+    onPrefetchReplies,
     applyReplies,
     applyCalendarReplies,
+    onCalendarReplies,
     onCreateEvent,
     applyEventResult,
     applyEventWindow,
@@ -1106,6 +1353,7 @@ function mergeSettings(s: AppState, v: GlassesSettings): AppState {
   if (next.lang !== v.lang) next = { ...next, lang: v.lang }
   if (next.quickReplyText !== v.quickReply) next = { ...next, quickReplyText: v.quickReply }
   if (next.llmConfigured !== v.llmConfigured) next = { ...next, llmConfigured: v.llmConfigured }
+  if (next.prefetch !== v.prefetch) next = { ...next, prefetch: v.prefetch }
 
   if (next.telegramConnected !== v.telegramConnected) {
     next = v.telegramConnected

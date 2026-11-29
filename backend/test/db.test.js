@@ -139,7 +139,14 @@ test('wipeAll removes sessions, tokens, settings, llm key and pending', () => {
     db.putAuthToken('hash', 's1', 1)
     db.putSettings(
       's1',
-      { lang: 'en', quickReply: 'ok', tone: 'short', selectedChats: ['user:1'], llmModel: 'm' },
+      {
+        lang: 'en',
+        quickReply: 'ok',
+        tone: 'short',
+        selectedChats: ['user:1'],
+        llmModel: 'm',
+        prefetch: 'normal',
+      },
       1,
     )
     db.putLlmKey('v1:x:y:z', 1)
@@ -211,13 +218,27 @@ test('a replacing login does not inherit the previous settings', () => {
     db.saveSession(row('s1'))
     db.putSettings(
       's1',
-      { lang: 'ru', quickReply: 'ok', tone: 'short', selectedChats: ['user:1'], llmModel: 'm' },
+      {
+        lang: 'ru',
+        quickReply: 'ok',
+        tone: 'short',
+        selectedChats: ['user:1'],
+        llmModel: 'm',
+        prefetch: 'normal',
+      },
       1,
     )
     // A row no session points at any more: the bulk delete has to catch it too.
     db.putSettings(
       'ghost',
-      { lang: 'en', quickReply: '', tone: '', selectedChats: null, llmModel: '' },
+      {
+        lang: 'en',
+        quickReply: '',
+        tone: '',
+        selectedChats: null,
+        llmModel: '',
+        prefetch: 'normal',
+      },
       1,
     )
 
@@ -228,7 +249,7 @@ test('a replacing login does not inherit the previous settings', () => {
 
     db.putSettings(
       's2',
-      { lang: 'en', quickReply: 'hi', tone: 'warm', selectedChats: null, llmModel: 'm' },
+      { lang: 'en', quickReply: 'hi', tone: 'warm', selectedChats: null, llmModel: 'm', prefetch: 'normal' },
       2,
     )
     // Saving the same session again keeps its own settings.

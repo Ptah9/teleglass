@@ -36,6 +36,7 @@ const toGlasses = (s: Settings, llmConfigured: boolean) => ({
   quickReply: effectiveQuickReply(s),
   telegramConnected: s.telegram,
   selectedChats: s.selectedChats,
+  prefetch: s.prefetch,
   llmConfigured,
 })
 
@@ -179,19 +180,7 @@ export default function App() {
     page.onReplies((chatId, messageId) => {
       void api
         .replies(chatId, messageId)
-        .then((result) => {
-          page.applyReplies(chatId, messageId, result)
-          // The screen is already usable; the calendar wave may arrive later
-          // or not at all. Its failure is invisible by design.
-          if (result.calendar !== null) {
-            void api
-              .calendarReplies(chatId, messageId)
-              .then((extra) => page.applyCalendarReplies(chatId, messageId, extra.replies))
-              .catch((err: unknown) => {
-                console.warn('[teleglass] calendar options were not generated:', err)
-              })
-          }
-        })
+        .then((result) => page.applyReplies(chatId, messageId, result))
         .catch((err: unknown) => {
           console.warn('[teleglass] replies were not generated:', err)
           // Flood control (429) and a lost network are not answers: closing the
@@ -204,6 +193,50 @@ export default function App() {
         })
     })
     return () => page.onReplies(null)
+  }, [page])
+
+  /**
+   * The same options, generated when the message arrives instead of when it is
+   * opened (v0.8.5). The page owns the queue limits (two at a time, six a
+   * minute, one attempt per message) and picks the messages; this is the
+   * request itself. Its failure is invisible by design — no screen may change
+   * because of background work.
+   */
+  useEffect(() => {
+    if (!page) return
+    page.onPrefetchReplies((chatId, messageId) => {
+      void api
+        .replies(chatId, messageId)
+        .then((result) => page.applyReplies(chatId, messageId, result))
+        .catch((err: unknown) => {
+          // A background 429 or a lost network is expected and stays quiet: only
+          // a real refusal is worth a console line, and never the message text.
+          const retry =
+            err instanceof AuthError && (err.status === 429 || err.code === 'network')
+          if (!retry) console.warn('[teleglass] preloaded options were not generated:', err)
+          page.applyReplies(chatId, messageId, null, retry)
+        })
+    })
+    return () => page.onPrefetchReplies(null)
+  }, [page])
+
+  /**
+   * The calendar-aware second wave is asked only when the options are opened,
+   * never by the prefetch: preloading it would double the spend for messages
+   * nobody looked at. The page knows when the message is on screen and whether
+   * its first wave named a window.
+   */
+  useEffect(() => {
+    if (!page) return
+    page.onCalendarReplies((chatId, messageId) => {
+      void api
+        .calendarReplies(chatId, messageId)
+        .then((extra) => page.applyCalendarReplies(chatId, messageId, extra.replies))
+        .catch((err: unknown) => {
+          console.warn('[teleglass] calendar options were not generated:', err)
+        })
+    })
+    return () => page.onCalendarReplies(null)
   }, [page])
 
   /**
@@ -478,6 +511,16 @@ export default function App() {
           tone: settings.tone,
           selectedChats: settings.selectedChats,
           llmModel: settings.llmModel,
+          prefetch: settings.prefetch,
+        })
+        // The backend echoes the mode it stored. The phone stays the source of
+        // truth (the glasses read it from here, not from the server), so a
+        // mismatch is only worth a line: it means the two disagree on a value,
+        // not that a screen has to change under the person.
+        .then((stored) => {
+          if (!api.demo && stored.prefetch !== settings.prefetch) {
+            console.warn('[teleglass] the backend stored another prefetch mode:', stored.prefetch)
+          }
         })
         .catch((err: unknown) => console.warn('[teleglass] settings were not mirrored:', err))
     }, 600)

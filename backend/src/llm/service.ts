@@ -75,9 +75,13 @@ const DAY_MS = 24 * 60 * 60_000
 const CONTEXT_FETCH = 30
 const SUMMARY_CHARS = 90
 const REPLY_CHARS = 120
-/** `/llm/replies` budget: one minute and at most this many admissions. */
+/**
+ * `/llm/replies` budget: one minute and at most this many admissions.
+ * DeepSeek allows 2500 concurrent, the 60/min is our own guard against a
+ * runaway loop, not a provider limit.
+ */
 const WINDOW_MS = 60_000
-const LIMIT_PER_WINDOW = 20
+const LIMIT_PER_WINDOW = 60
 /** Above this many session keys, fully expired windows are dropped. */
 const PRUNE_AT = 256
 /** Text width of the CHAT body; "long" is the same 5-line rule as on the glasses. */

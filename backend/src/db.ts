@@ -45,6 +45,7 @@ export interface SettingsRow {
   tone: string
   selected_chats: string | null
   llm_model: string
+  prefetch: string
 }
 
 export interface CachedReply {
@@ -103,6 +104,7 @@ CREATE TABLE IF NOT EXISTS settings (
   tone TEXT NOT NULL DEFAULT '',
   selected_chats TEXT,
   llm_model TEXT NOT NULL DEFAULT '',
+  prefetch TEXT NOT NULL DEFAULT 'normal',
   updated_at INTEGER NOT NULL
 );
 
@@ -177,6 +179,7 @@ export class Db {
     }
     this.db.exec(SCHEMA)
     this.dropLegacyFutureTokens()
+    this.ensureSettingsColumns()
   }
 
   close(): void {
@@ -199,6 +202,20 @@ export class Db {
     if (columns.some((column) => column.name === 'token_hash')) return
     this.db.exec('DROP TABLE future_token')
     this.db.exec(FUTURE_TOKEN_SCHEMA)
+  }
+
+  /**
+   * A file written before v0.8.5 has a `settings` table without `prefetch`.
+   * Unlike `future_token`, this row is the person's own settings (tone, chat
+   * list, model), so the table is extended in place: `ADD COLUMN` with a default
+   * keeps every existing row and gives old ones `normal`.
+   */
+  private ensureSettingsColumns(): void {
+    const columns = this.db.prepare('PRAGMA table_info(settings)').all() as unknown as Array<{
+      name: string
+    }>
+    if (columns.some((column) => column.name === 'prefetch')) return
+    this.db.exec("ALTER TABLE settings ADD COLUMN prefetch TEXT NOT NULL DEFAULT 'normal'")
   }
 
   // ---- session -----------------------------------------------------------
@@ -339,14 +356,15 @@ export class Db {
   putSettings(sessionId: string, payload: SettingsPayload, now: number): void {
     this.db
       .prepare(
-        `INSERT INTO settings (session_id, lang, quick_reply, tone, selected_chats, llm_model, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO settings (session_id, lang, quick_reply, tone, selected_chats, llm_model, prefetch, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(session_id) DO UPDATE SET
            lang = excluded.lang,
            quick_reply = excluded.quick_reply,
            tone = excluded.tone,
            selected_chats = excluded.selected_chats,
            llm_model = excluded.llm_model,
+           prefetch = excluded.prefetch,
            updated_at = excluded.updated_at`,
       )
       .run(
@@ -356,6 +374,7 @@ export class Db {
         payload.tone,
         payload.selectedChats === null ? null : JSON.stringify(payload.selectedChats),
         payload.llmModel,
+        payload.prefetch,
         now,
       )
   }
@@ -363,7 +382,9 @@ export class Db {
   /** Settings the LLM needs: tone, language fallback, model. */
   getSettings(sessionId: string): SettingsRow | null {
     const row = this.db
-      .prepare('SELECT lang, quick_reply, tone, selected_chats, llm_model FROM settings WHERE session_id = ?')
+      .prepare(
+        'SELECT lang, quick_reply, tone, selected_chats, llm_model, prefetch FROM settings WHERE session_id = ?',
+      )
       .get(sessionId)
     return (row as unknown as SettingsRow | undefined) ?? null
   }

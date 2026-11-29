@@ -1,5 +1,6 @@
 import type { Lang } from '../i18n'
 import { MOCK_QUICK_REPLY } from '../state/data'
+import type { PrefetchMode } from '../state/types'
 import { DEFAULT_LLM_MODEL, isLlmModel, type LlmModel } from './llm'
 
 /**
@@ -27,6 +28,11 @@ export interface Settings {
   telegram: boolean
   /** Model for summaries and reply options; the key itself never lives here. */
   llmModel: LlmModel
+  /**
+   * How eagerly the glasses generate reply options ahead of the tap (v0.8.5).
+   * A blob written before this field — and the demo — reads `normal`.
+   */
+  prefetch: PrefetchMode
 }
 
 /** Quick reply budget from ux-webview.md §3 (T3). */
@@ -49,11 +55,17 @@ export function defaultSettings(): Settings {
     selectedChats: null,
     telegram: false,
     llmModel: DEFAULT_LLM_MODEL,
+    prefetch: 'normal',
   }
 }
 
 function toneOf(raw: unknown): Tone {
   return raw === 'warm' || raw === 'formal' ? raw : 'short'
+}
+
+/** Not a mode the screen offers (an old blob, a hand-edited value): `normal`. */
+function prefetchOf(raw: unknown): PrefetchMode {
+  return raw === 'off' || raw === 'full' ? raw : 'normal'
 }
 
 /** Never throws: a broken or old blob falls back to defaults field by field. */
@@ -83,6 +95,7 @@ export function loadSettings(): Settings {
       selectedChats: selectedChats && selectedChats.length > 0 ? selectedChats : null,
       telegram: parsed.telegram === true,
       llmModel: isLlmModel(parsed.llmModel) ? parsed.llmModel : fallback.llmModel,
+      prefetch: prefetchOf(parsed.prefetch),
     }
   } catch {
     return fallback

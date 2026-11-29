@@ -5,6 +5,7 @@ import type { GoogleStatus, Health, LlmModelInfo, StatusLevel } from '../api/typ
 import type { Lang, TFunc } from '../i18n'
 import { LLM_MODELS, modelLabel } from '../store/llm'
 import { QUICK_REPLY_MAX, type Settings, type Tone } from '../store/settings'
+import type { PrefetchMode } from '../state/types'
 import {
   Button,
   Field,
@@ -211,6 +212,18 @@ export function SettingsScreen({
     { value: 'warm', label: t('phone.settings.tone.warm') },
     { value: 'formal', label: t('phone.settings.tone.formal') },
   ]
+  const prefetchOptions: { value: PrefetchMode; label: string }[] = [
+    { value: 'off', label: t('phone.settings.prefetch.off') },
+    { value: 'normal', label: t('phone.settings.prefetch.normal') },
+    { value: 'full', label: t('phone.settings.prefetch.full') },
+  ]
+  // One row of explanation per mode: the choice is a spend decision, and the
+  // three answers differ in what they cost, not only in how they are named.
+  const prefetchHints: Record<PrefetchMode, string> = {
+    off: t('phone.settings.prefetch.offHint'),
+    normal: t('phone.settings.prefetch.normalHint'),
+    full: t('phone.settings.prefetch.fullHint'),
+  }
   const langOptions: { value: Lang; label: string }[] = [
     { value: 'en', label: t('phone.settings.language.en') },
     { value: 'ru', label: t('phone.settings.language.ru') },
@@ -298,6 +311,23 @@ export function SettingsScreen({
             value={settings.tone}
             onChange={(tone) => onChange({ tone })}
           />
+        </section>
+
+        {/* Reply options are generated ahead of the tap (v0.8.5). */}
+        <section className="section">
+          <h2 className="section__label">{t('phone.settings.prefetch')}</h2>
+          <Segmented
+            name="prefetch"
+            label={t('phone.settings.prefetch')}
+            options={prefetchOptions}
+            value={settings.prefetch}
+            onChange={(prefetch) => onChange({ prefetch })}
+          />
+          {/* `field-foot` is the existing "hint under a control" slot: a
+              margin, no new CSS in a file this ticket does not own. */}
+          <div className="field-foot">
+            <span className="detail dim">{prefetchHints[settings.prefetch]}</span>
+          </div>
         </section>
 
         <section className="section">
