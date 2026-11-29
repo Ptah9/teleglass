@@ -30,7 +30,7 @@ async function serve(
   response: ServerResponse,
 ): Promise<void> {
   try {
-    const result = await readAndHandle(deps, request)
+    const result = await readAndHandle(deps, request, response)
     write(response, result)
   } catch {
     write(response, {
@@ -41,11 +41,25 @@ async function serve(
   }
 }
 
-function readAndHandle(deps: HandlerDeps, request: IncomingMessage): Promise<OutgoingResponse> {
+function readAndHandle(
+  deps: HandlerDeps,
+  request: IncomingMessage,
+  response: ServerResponse,
+): Promise<OutgoingResponse> {
   return new Promise((resolve) => {
     const chunks: Buffer[] = []
     let size = 0
     let tooBig = false
+    // The socket leaving mid-flight is a `close` on the **response** before it
+    // was written, not a `close` on the request: since Node 16 `IncomingMessage`
+    // emits `close` as soon as the body is fully read (for a GET — immediately),
+    // and `aborted` never fires on a plain client disconnect. A held
+    // `/chats/wait` needs the real one, otherwise it answers at once and the
+    // phone spins once a second (T8.1).
+    const gone = new AbortController()
+    response.on('close', () => {
+      if (!response.writableEnded) gone.abort()
+    })
 
     request.on('data', (chunk: Buffer) => {
       size += chunk.length
@@ -68,12 +82,16 @@ function readAndHandle(deps: HandlerDeps, request: IncomingMessage): Promise<Out
         path: request.url ?? '/',
         headers: request.headers as IncomingHttpHeaders,
         body: Buffer.concat(chunks).toString('utf8'),
+        signal: gone.signal,
       }).then(resolve)
     })
   })
 }
 
 function write(response: ServerResponse, result: OutgoingResponse): void {
+  // A held `/chats/wait` may have been released because the client hung up: the
+  // socket is gone and writing to it is a no-op at best (final review M4).
+  if (response.destroyed) return
   if (response.headersSent) return
   response.writeHead(result.status, {
     'Content-Type': 'application/json; charset=utf-8',

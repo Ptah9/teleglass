@@ -87,7 +87,7 @@ export interface Page {
   /** Phone settings (T1/T3) pushed into the screen state. */
   applySettings(settings: GlassesSettings): void
   /** Real chats from the backend; `status` says whether they are real at all. */
-  applyChats(status: FeedStatus, chats: MockChat[] | null, merge?: boolean): void
+  applyChats(status: FeedStatus, chats: MockChat[] | null, merge?: boolean, reorder?: boolean): void
   /**
    * The screen asked for fresh data (tap on an empty CHATS, or the WebView came
    * back to the foreground). The page has no network — the WebView fetches and
@@ -1042,9 +1042,16 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
    * A feed is a full snapshot of what the glasses may show; the reducer decides
    * how the current screen survives it. `demo` restores the mock set, `loading`
    * and `error` clear the list — a connected account is never shown mocks.
+   * `reorder` is set by a refresh the user asked for (first load, foreground);
+   * the long-poll leaves it off so the rows under a tap do not move (T9).
    */
-  function applyChats(status: FeedStatus, chats: MockChat[] | null, merge = false): void {
-    publish(reduce(s, { type: 'feed', status, chats, merge }))
+  function applyChats(
+    status: FeedStatus,
+    chats: MockChat[] | null,
+    merge = false,
+    reorder = false,
+  ): void {
+    publish(reduce(s, { type: 'feed', status, chats, merge, reorder }))
     // A new feed is the moment to warm the options — and the end of a 429
     // pause: the queue is rebuilt from what the snapshot says now.
     prefetchBlocked = false

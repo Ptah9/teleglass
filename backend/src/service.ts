@@ -12,6 +12,7 @@ import type {
   MessageSummary,
   SettingsPayload,
 } from './contract.js'
+import type { ChangeAnswer } from './tg/changes.js'
 
 /** A downloaded voice message: the container as Telegram stores it. */
 export interface VoiceAudio {
@@ -50,6 +51,20 @@ export interface AuthService {
   deleteAll(token: string | null): Promise<void>
 
   chats(token: string | null): Promise<ChatSummary[]>
+
+  /**
+   * `GET /chats/wait`: hold until Telegram reports a change for this account.
+   * Answers at once when a change happened after `version` (the counter from a
+   * previous answer), otherwise within the hold time or `{ changed: false }`.
+   * Only the fact and the counter leave here — never a chat or a message.
+   * `signal` is the client's connection: when it closes, the hold is released.
+   */
+  waitForChange(
+    token: string | null,
+    version: number,
+    signal?: AbortSignal,
+  ): Promise<ChangeAnswer>
+
   /**
    * The last messages of one dialog, oldest first - the CHAT screen pages from
    * the top. Without an access hash in the request the service resolves the

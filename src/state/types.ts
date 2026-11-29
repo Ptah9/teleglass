@@ -46,8 +46,17 @@ export type AppEvent =
    * Real chats from the backend (the WebView fetched them, the page cannot).
    * `demo` is the mock set; `loading`/`error` clear the list instead of faking it.
    * `merge` keeps chats that this (incomplete) snapshot did not carry.
+   * `reorder` lets a deliberate refresh (first load, foreground) rebuild the
+   * order; a background update must not, or the row the firmware drew a moment
+   * ago moves and its tap index lands on a neighbour (T9).
    */
-  | { type: 'feed'; status: FeedStatus; chats: MockChat[] | null; merge?: boolean }
+  | {
+      type: 'feed'
+      status: FeedStatus
+      chats: MockChat[] | null
+      merge?: boolean
+      reorder?: boolean
+    }
   /**
    * The WebView fetched reply options for one message. `null`-ish (`ok: false`)
    * is an honest failure: the message keeps an empty list and the actions stay.

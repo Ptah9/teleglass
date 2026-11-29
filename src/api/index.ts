@@ -81,6 +81,7 @@ export const api: Api = {
   logout: async () => (await ready()).logout(),
   deleteAll: async () => (await ready()).deleteAll(),
   chats: async () => (await ready()).chats(),
+  waitForChange: async (version, signal) => (await ready()).waitForChange(version, signal),
   messages: async (chatId) => (await ready()).messages(chatId),
   sendReply: async (chatId, messageId, text) =>
     (await ready()).sendReply(chatId, messageId, text),

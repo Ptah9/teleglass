@@ -32,6 +32,7 @@ import {
  *   POST   /auth/logout
  *   DELETE /data
  *   GET    /chats                  → ChatSummary[]
+ *   GET    /chats/wait?version=<n> → { changed, version } (held until a change)
  *   GET    /chats/:id/messages     → MessageSummary[] (oldest first)
  *   POST   /chats/:id/send         {messageId, text} → { id, at }
  *   POST   /chats/:id/read         {messageId} or {} → 204
@@ -82,6 +83,12 @@ const TRANSCRIBE_TIMEOUT_MS = 43_000
  * error for a message that is still on its way.
  */
 const VOICE_TIMEOUT_MS = 21_000
+/**
+ * The feed watch is a hold, not a fetch: the backend keeps the request for up to
+ * 25 s (`CHANGE_HOLD_MS`) and the usual 10 s would cut every quiet wait into a
+ * network error. Above the hold with room for a slow reply.
+ */
+const WAIT_TIMEOUT_MS = 30_000
 /**
  * v0.8: the first wave waits for the Telegram context, the week's busy cache
  * (first time only) and the 8 s provider budget. The actions are already on
@@ -157,6 +164,14 @@ async function request<T>(
 ): Promise<T> {
   const controller = new AbortController()
   const timer = window.setTimeout(() => controller.abort(), timeoutMs)
+  // A caller's own signal (the held feed watch) has to cancel this request too:
+  // the timeout is a separate deadline, not a replacement for it.
+  const outer = init.signal
+  const onOuterAbort = (): void => controller.abort()
+  if (outer) {
+    if (outer.aborted) controller.abort()
+    else outer.addEventListener('abort', onOuterAbort, { once: true })
+  }
   const headers = new Headers(init.headers)
   headers.set('Accept', 'application/json')
   if (init.body !== undefined) headers.set('Content-Type', 'application/json')
@@ -197,6 +212,7 @@ async function request<T>(
     if (body === null && controller.signal.aborted) throw new AuthError('network')
   } finally {
     window.clearTimeout(timer)
+    outer?.removeEventListener('abort', onOuterAbort)
   }
 
   if (!ok) {
@@ -349,6 +365,29 @@ export function createRealApi(base: string): Api {
           },
         ]
       })
+    },
+
+    /**
+     * The feed watch: held by the backend until Telegram reports a change, so a
+     * message reaches the glasses without a foreground or a timer. The body is
+     * two fields; the list itself is still `chats()`.
+     */
+    async waitForChange(
+      version: number,
+      signal?: AbortSignal,
+    ): Promise<{ changed: boolean; version: number }> {
+      const body = await request<unknown>(
+        base,
+        `/chats/wait?version=${String(Math.floor(version))}`,
+        signal ? { signal } : {},
+        WAIT_TIMEOUT_MS,
+      )
+      const raw = body && typeof body === 'object' ? (body as Record<string, unknown>) : {}
+      // The counter is the loop's cursor: a body without it would leave the
+      // caller sending a stale value forever, so fall back to its own.
+      const next =
+        typeof raw.version === 'number' && raw.version >= 0 ? Math.floor(raw.version) : version
+      return { changed: raw.changed === true, version: next }
     },
 
     async messages(chatId: string): Promise<MessageSummary[]> {

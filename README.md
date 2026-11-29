@@ -198,6 +198,7 @@ implementation is `src/api/client.ts`.
 | `POST` | `/api/auth/logout` | drop the Telegram session |
 | `DELETE` | `/api/data` | remove the session and stored data |
 | `GET` | `/api/chats` | `[{ id, title, preview, unread }]` for T1 and the glasses feed |
+| `GET` | `/api/chats/wait?version=<n>` | long-poll for the feed: held up to 25 s until Telegram reports a change, answers `{ changed, version }`; the version is a counter the caller sends back, never a clock; the list itself comes from `/api/chats`; a second concurrent wait on the same session answers at once, and a closed socket releases the hold |
 | `GET` | `/api/chats/:id/messages` | last messages of one dialog, oldest first: `[{ id, at, text, out, media?, voice? }]`; `voice: true` marks a voice note to transcribe |
 | `POST` | `/api/chats/:id/send` | `{ messageId, text }` → `{ id, at }`; `random_id` comes from the pair, so a retry does not duplicate; a refusal is 502 `{ error: "send" }` |
 | `POST` | `/api/chats/:id/voice` | `{ messageId, audio }` (base64 PCM) → `{ id, at }`, a voice note; its own stable `random_id` from the pair (the text one collides); a refusal is 502 `{ error: "send" }` |

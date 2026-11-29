@@ -33,6 +33,7 @@ import type { AuthService, VoiceAudio, VoiceFile } from '../service.js'
 import { raceTimeout } from '../timeout.js'
 import { hashToken, newBearerToken } from '../tokens.js'
 import { ClientRegistry, type TgClient } from './clients.js'
+import { CHANGE_HOLD_MS, ChangeBoard, type ChangeAnswer } from './changes.js'
 import { isNetworkError, isSessionDead, loggableError, toContractError } from './errors.js'
 
 /** How long a half-finished login is allowed to wait for the human. */
@@ -103,6 +104,10 @@ export interface AuthServiceDeps {
   db: Db
   clients: ClientRegistry
   log: Logger
+  /** The same board the client registry marks updates on; injected in tests. */
+  changes?: ChangeBoard
+  /** How long `/chats/wait` is held before it answers "nothing yet". */
+  changesHoldMs?: number
 }
 
 /** A cached dialog row: what `/messages` needs to read the unread window. */
@@ -119,6 +124,8 @@ export class TelegramAuthService implements AuthService {
   private readonly db: Db
   private readonly clients: ClientRegistry
   private readonly log: Logger
+  private readonly changes: ChangeBoard
+  private readonly changesHoldMs: number
 
   private readonly pending = new Map<string, Pending>()
   private latestPendingId: string | null = null
@@ -144,6 +151,8 @@ export class TelegramAuthService implements AuthService {
     this.db = deps.db
     this.clients = deps.clients
     this.log = deps.log
+    this.changes = deps.changes ?? new ChangeBoard()
+    this.changesHoldMs = deps.changesHoldMs ?? CHANGE_HOLD_MS
   }
 
   boot(): void {
@@ -547,6 +556,58 @@ export class TelegramAuthService implements AuthService {
       this.log.warn('chats.failed', { rpc: loggableError(err), mapped: contract.code })
       throw contract
     }
+  }
+
+  /**
+   * `GET /chats/wait`. The answer itself comes from the board the update handler
+   * marks, but the subscription lives on the MTProto client — and after a restart
+   * there is no client yet, so a wait that only watched the board held 25 s and
+   * answered "nothing" forever. Raising the client first is what makes the first
+   * wait after a restart work.
+   *
+   * A token without a stored session is 401 like every other authenticated
+   * route, so a revoked link cannot keep a socket open. A session that can never
+   * produce a client (dead key, unreadable blob) is 401 too: holding it would be
+   * a silent 25 s wait on a feed that cannot update. A client that merely failed
+   * to come up (network, timeout) is `{ changed: false }`: the next wait retries.
+   */
+  async waitForChange(
+    token: string | null,
+    version: number,
+    signal?: AbortSignal,
+  ): Promise<ChangeAnswer> {
+    const session = this.requireSession(token)
+    try {
+      await this.ensureClient(session)
+    } catch (err) {
+      if (isSessionDead(err) || (err instanceof ContractError && err.status === 401)) {
+        this.dropDeadSession(session)
+        throw new ContractError('unknown', 401)
+      }
+      // No text, no chat id: the event says only "a session exists without a
+      // client right now". The feed stays quiet and the next wait tries again.
+      this.log.warn('auth.wait.noClient', { userId: session.user_id })
+      return { changed: false, version: this.changes.version(session.id) }
+    }
+    return this.changes.wait(session.id, version, this.changesHoldMs, signal)
+  }
+
+  /**
+   * The connected client for a stored session, creating and subscribing it when
+   * this process has none (the same call `forSession` makes on every other
+   * route, without rebuilding a client that already exists). A session blob the
+   * master key cannot open is not a session: it becomes `401` here, never a
+   * client and never a hold.
+   */
+  private async ensureClient(session: SessionRow): Promise<void> {
+    let sessionString: string
+    try {
+      sessionString = decrypt(session.enc_session, this.config.encKey, `session:${session.id}`)
+    } catch {
+      throw new ContractError('unknown', 401)
+    }
+    if (sessionString.length === 0) throw new ContractError('unknown', 401)
+    await this.wait(this.clients.forSession(session.id, sessionString), CONNECT_MS)
   }
 
   async messages(

@@ -213,7 +213,7 @@ export function reduce(s: AppState, e: AppEvent): AppState {
       // logic has nothing to change, the screen stays as it was.
       return s
     case 'feed':
-      return onFeed(s, e.status, e.chats, e.merge === true)
+      return onFeed(s, e.status, e.chats, e.merge === true, e.reorder === true)
     case 'llmReplies':
       return onLlmReplies(s, e)
     case 'llmCalendarReplies':
@@ -290,15 +290,33 @@ function chatsScreen(s: AppState): AppState {
  * not move the message under the user's eyes, so the open screen and the CHATS
  * selection are carried over by id, not by index. `loading`/`error` clear the
  * list: a connected account never falls back to the demo set.
+ *
+ * The same goes for the row order while CHATS is open (T9): the firmware reports
+ * a tap as an index into the list it drew, and the feed can land between that
+ * drawing and the tap (the click is debounced for the double tap). Rebuilding
+ * the order then opens a neighbour. So a snapshot only sorts the list when the
+ * user is not looking at it — a deliberate refresh (`reorder`) or any other
+ * screen — and otherwise keeps the rows where they are.
  */
-function onFeed(s: AppState, status: FeedStatus, chats: MockChat[] | null, merge: boolean): AppState {
+function onFeed(
+  s: AppState,
+  status: FeedStatus,
+  chats: MockChat[] | null,
+  merge: boolean,
+  reorder: boolean,
+): AppState {
   const fresh = chats ?? []
   // The feed re-reads Telegram messages; the reply options and the summary it
   // already paid for are ours and must survive a refresh (id → id).
-  const incoming =
-    status === 'ready'
-      ? withLlmData(s.chats, merge && s.feedStatus === 'ready' ? withKeptChats(s.chats, fresh) : fresh)
-      : []
+  const carried = merge && s.feedStatus === 'ready'
+  const keeping =
+    status === 'ready' && !reorder && s.screen.kind === 'chats' && s.feedStatus === 'ready'
+  const order = keeping
+    ? withKeptOrder(s.chats, fresh, carried)
+    : carried
+      ? withKeptChats(s.chats, fresh)
+      : fresh
+  const incoming = status === 'ready' ? withLlmData(s.chats, order) : []
   const next =
     status === 'demo'
       ? MOCK_CHATS
@@ -354,6 +372,32 @@ function withKeptChats(old: MockChat[], fresh: MockChat[]): MockChat[] {
   const seen = new Set(fresh.map((chat) => chat.id))
   const kept = old.filter((chat) => !seen.has(chat.id))
   return kept.length === 0 ? fresh : [...fresh, ...kept]
+}
+
+/**
+ * The same rows in the same places: an existing chat is updated in its old row,
+ * a newcomer is appended, a chat the snapshot no longer carries is dropped
+ * (`merge` — kept, because an incomplete snapshot says nothing about it).
+ *
+ * This is what makes a tap safe: only an addition or a removal can move a row,
+ * and both are rare enough to be worth the stale index, while "a new message
+ * lifts its chat to the top" happens on every update.
+ */
+function withKeptOrder(old: MockChat[], fresh: MockChat[], merge: boolean): MockChat[] {
+  const byId = new Map(fresh.map((chat) => [chat.id, chat]))
+  const out: MockChat[] = []
+  for (const chat of old) {
+    const updated = byId.get(chat.id)
+    if (updated) {
+      out.push(updated)
+      byId.delete(chat.id)
+    } else if (merge) {
+      out.push(chat)
+    }
+  }
+  // What is left is the newcomer: in the snapshot's own order, after the rows
+  // that were already on screen.
+  return out.concat([...byId.values()])
 }
 
 /**

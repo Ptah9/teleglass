@@ -12,6 +12,7 @@ import { createHttpServer } from './http/server.js'
 import { LlmService } from './llm/service.js'
 import { Logger, describeError } from './log.js'
 import { SttService } from './stt/service.js'
+import { ChangeBoard } from './tg/changes.js'
 import { ClientRegistry } from './tg/clients.js'
 import { TelegramAuthService } from './tg/service.js'
 import { VoiceService } from './voice/service.js'
@@ -30,8 +31,10 @@ async function main(): Promise<void> {
   const db = new Db(config.dbPath)
 
   let clients: ClientRegistry
+  // One board for the whole process: the clients mark it, `GET /chats/wait` waits on it.
+  const changes = new ChangeBoard()
   try {
-    clients = new ClientRegistry(config)
+    clients = new ClientRegistry(config, changes)
   } catch (err) {
     const message = err instanceof Error ? err.message : 'transport configuration is invalid'
     process.stderr.write(`teleglass-backend: ${message}\n`)
@@ -39,7 +42,7 @@ async function main(): Promise<void> {
     process.exit(1)
   }
 
-  const auth = new TelegramAuthService({ config, db, clients, log })
+  const auth = new TelegramAuthService({ config, db, clients, log, changes })
   auth.boot()
 
   const google = new GoogleService({ config, db, log, auth })
@@ -84,6 +87,9 @@ async function main(): Promise<void> {
     if (stopping) return
     stopping = true
     log.info('shutdown', { signal })
+    // A held `/chats/wait` is an open connection: `server.close()` waits for it,
+    // so the wait is released first, otherwise stop takes the whole 25 s hold.
+    changes.clear()
     server.close(() => {
       void auth
         .stop()

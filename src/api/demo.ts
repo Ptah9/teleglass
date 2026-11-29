@@ -228,6 +228,15 @@ export function createDemoApi(options: DemoApiOptions = {}): Api {
       }))
     },
 
+    /**
+     * The demo has no Telegram and no backend to hold a request: it answers
+     * "nothing changed" at once, with the caller's own counter. `App` does not
+     * start the watch in demo mode, so this only keeps one `Api` shape.
+     */
+    async waitForChange(version: number): Promise<{ changed: boolean; version: number }> {
+      return { changed: false, version }
+    },
+
     async messages(chatId: string): Promise<MessageSummary[]> {
       await sleep(120)
       const chat = MOCK_CHATS.find((item) => item.id === chatId)

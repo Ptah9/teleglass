@@ -40,6 +40,19 @@ const toGlasses = (s: Settings, llmConfigured: boolean) => ({
   llmConfigured,
 })
 
+/**
+ * A failed watch (the backend restarted, the laptop slept) is retried after
+ * this pause rather than at once: a loop that fails instantly would hammer a
+ * server that is already down.
+ */
+const FEED_WATCH_RETRY_MS = 5_000
+/**
+ * The backend answers a second concurrent wait at once, and a quiet answer that
+ * returns this fast cannot have been a real hold. Pausing briefly keeps a
+ * duplicated loop (a reloaded WebView, a second tab) from spinning.
+ */
+const FEED_WATCH_SPIN_MS = 1_000
+
 export default function App() {
   const dev = useMemo(() => {
     const params = new URLSearchParams(window.location.search)
@@ -67,6 +80,19 @@ export default function App() {
   const feedBusy = useRef(false)
   /** A refresh that arrived during a request is replayed once, not dropped. */
   const feedAgain = useRef(false)
+  /**
+   * A replayed refresh that was deliberate (`reorder`) stays deliberate: the
+   * feed that answers it may sort the list even if the request that opened it
+   * was a background one (T9).
+   */
+  const feedReorder = useRef(false)
+  /**
+   * The last `/chats/wait` counter, from 0 at mount. A counter, not a clock: the
+   * browser and the backend do not share a clock, and T8.1 lost events on that
+   * disagreement. Every answer carries the value to continue from, including a
+   * restarted backend that starts counting again.
+   */
+  const feedVersion = useRef(0)
   /** The in-flight request must not apply a snapshot after a disconnect. */
   const telegramNow = useRef(settings.telegram)
 
@@ -111,64 +137,194 @@ export default function App() {
    * and hands over a full snapshot. A connected account never falls back to the
    * mock chats: with no list yet the screen says "checking", and a failed load
    * is an explicit error with a retry, not silence.
+   *
+   * `reorder` is the difference between "the user asked for this list" (first
+   * load, foreground, an empty CHATS) and "something arrived" (the long-poll).
+   * Only the first may rebuild the order: rows moving under a debounced tap
+   * send the tap to a neighbour (T9).
    */
-  const reloadFeed = useCallback(async () => {
-    if (!page) return
-    if (!settings.telegram) {
-      page.applyChats('demo', null)
-      return
-    }
-    if (feedBusy.current) {
-      // Foreground came back, or the empty list was tapped, while a request is
-      // in flight: repeat it once it finishes instead of losing the signal.
-      feedAgain.current = true
-      return
-    }
-    feedBusy.current = true
-    try {
-      do {
-        feedAgain.current = false
-        // A background refresh keeps the list the user already sees; "checking"
-        // is only honest when there is nothing to show yet. The demo set is a
-        // list too: going through "loading" would drop the read map and bring
-        // back the chat that was just answered.
-        const feed = page.state().feedStatus
-        const known = feed === 'ready' || feed === 'demo'
-        if (!known) page.applyChats('loading', null)
-        try {
-          const snapshot = await loadFeed(settings.selectedChats)
-          if (!telegramNow.current) continue
-          if (snapshot.status === 'error') {
-            // A failed refresh keeps the list the user already sees; only the
-            // first load has nothing to keep and says "could not load".
-            if (!known) page.applyChats('error', null)
-            else console.warn('[teleglass] feed refresh failed; keeping the current list')
-          } else {
-            // An incomplete snapshot still updates the chats it got; `merge`
-            // keeps the ones that failed this round instead of dropping them.
-            page.applyChats(snapshot.status, snapshot.chats, known && !snapshot.complete)
+  const reloadFeed = useCallback(
+    async (reorder: boolean): Promise<boolean> => {
+      if (!page) return true
+      if (!settings.telegram) {
+        page.applyChats('demo', null)
+        return true
+      }
+      if (feedBusy.current) {
+        // Foreground came back, or the empty list was tapped, while a request is
+        // in flight: repeat it once it finishes instead of losing the signal.
+        feedAgain.current = true
+        if (reorder) feedReorder.current = true
+        return true
+      }
+      feedBusy.current = true
+      let ok = true
+      try {
+        do {
+          feedAgain.current = false
+          const sortable = reorder || feedReorder.current
+          feedReorder.current = false
+          // A background refresh keeps the list the user already sees; "checking"
+          // is only honest when there is nothing to show yet. The demo set is a
+          // list too: going through "loading" would drop the read map and bring
+          // back the chat that was just answered.
+          const feed = page.state().feedStatus
+          const known = feed === 'ready' || feed === 'demo'
+          if (!known) page.applyChats('loading', null)
+          try {
+            const snapshot = await loadFeed(settings.selectedChats)
+            if (!telegramNow.current) continue
+            if (snapshot.status === 'error') {
+              // A failed refresh keeps the list the user already sees; only the
+              // first load has nothing to keep and says "could not load".
+              ok = false
+              if (!known) page.applyChats('error', null)
+              else console.warn('[teleglass] feed refresh failed; keeping the current list')
+            } else {
+              // An incomplete snapshot still updates the chats it got; `merge`
+              // keeps the ones that failed this round instead of dropping them.
+              page.applyChats(
+                snapshot.status,
+                snapshot.chats,
+                known && !snapshot.complete,
+                sortable,
+              )
+            }
+          } catch (err) {
+            ok = false
+            console.warn('[teleglass] the glasses feed was not loaded:', err)
+            if (!known && telegramNow.current) page.applyChats('error', null)
           }
-        } catch (err) {
-          console.warn('[teleglass] the glasses feed was not loaded:', err)
-          if (!known && telegramNow.current) page.applyChats('error', null)
-        }
-      } while (feedAgain.current && telegramNow.current)
-    } finally {
-      feedBusy.current = false
-    }
-  }, [page, settings.telegram, settings.selectedChats])
+        } while (feedAgain.current && telegramNow.current)
+      } finally {
+        feedBusy.current = false
+        feedReorder.current = false
+      }
+      return ok
+    },
+    [page, settings.telegram, settings.selectedChats],
+  )
 
   useEffect(() => {
-    void reloadFeed()
+    void reloadFeed(true)
+  }, [reloadFeed])
+
+  /**
+   * The newest `reloadFeed` for the feed watch. The watch must not restart when
+   * the chat selection changes: a held request would be left behind and the
+   * backend would answer the next one at once as a duplicate. The ref keeps the
+   * call pointed at the current settings.
+   */
+  const reloadFeedRef = useRef(reloadFeed)
+  useEffect(() => {
+    reloadFeedRef.current = reloadFeed
   }, [reloadFeed])
 
   // The glasses ask for a refresh themselves: a tap on an empty CHATS, or coming
-  // back to the foreground. They hold no network client — this is the hook.
+  // back to the foreground. They hold no network client — this is the hook. The
+  // user asked, so the list may be sorted again (nothing is under a finger yet).
   useEffect(() => {
     if (!page) return
-    page.onRefresh(() => void reloadFeed())
+    page.onRefresh(() => void reloadFeed(true))
     return () => page.onRefresh(null)
   }, [page, reloadFeed])
+
+  /**
+   * The feed watches Telegram by itself (T8, v0.8.6). `GET /chats/wait` is held
+   * on the backend until an MTProto update arrives, so a new message reaches the
+   * glasses without a foreground and without a polling timer. One loop per
+   * mounted page: the backend answers a second concurrent wait at once, which a
+   * duplicate loop would turn into a busy spin.
+   *
+   * The held request is cancelled, not abandoned: a reloaded WebView used to
+   * leave its wait on the backend until the hold expired, and the backend then
+   * owned the session's only waiting slot with nobody listening (T8.1).
+   */
+  useEffect(() => {
+    if (!page || api.demo || !settings.telegram) return
+
+    let stopped = false
+    let inFlight = false
+    let timer = 0
+    /** The request in flight; `abort()` on unmount and on going hidden. */
+    let held: AbortController | null = null
+
+    const step = async (): Promise<void> => {
+      // A hidden tab holds no socket: the WebView is not on screen and the
+      // next foreground reloads the list on its own (`page.onRefresh`).
+      if (stopped || inFlight || document.hidden) return
+      inFlight = true
+      const started = Date.now()
+      const request = new AbortController()
+      held = request
+      let again = true
+      try {
+        const change = await api.waitForChange(feedVersion.current, request.signal)
+        if (stopped) return
+        // The counter always moves to what the backend said: this is what keeps
+        // the loop honest across a backend restart, where counting starts over.
+        feedVersion.current = change.version
+        if (change.changed) {
+          // `reloadFeed` is already single-flight: a burst of events during a
+          // fetch is coalesced there instead of opening a second request. This
+          // one is background work: the rows must stay where the user saw them.
+          // A failed fetch keeps the list but would lose the event for good —
+          // the version has already moved — so it is retried once, quietly.
+          again = false
+          void reloadFeedRef.current(false).then((ok) => {
+            if (ok || stopped) return
+            timer = window.setTimeout(() => {
+              timer = 0
+              void step()
+            }, FEED_WATCH_RETRY_MS)
+          })
+        } else if (Date.now() - started < FEED_WATCH_SPIN_MS) {
+          // A quiet answer this fast is not a real hold: another wait already
+          // owns the session. Retrying at once would spin for the whole hold.
+          again = false
+          timer = window.setTimeout(() => {
+            timer = 0
+            void step()
+          }, FEED_WATCH_SPIN_MS)
+        }
+      } catch (err) {
+        // Our own abort, not a failure: the page is hidden or gone, and the loop
+        // must not keep asking. Nothing is logged and nothing is retried.
+        if (request.signal.aborted) return
+        // A 401 arrives here too; the client has already dropped the token and
+        // the effect stops as soon as `settings.telegram` follows.
+        console.warn('[teleglass] the feed watch was interrupted:', err)
+        again = false
+        timer = window.setTimeout(() => {
+          timer = 0
+          void step()
+        }, FEED_WATCH_RETRY_MS)
+      } finally {
+        inFlight = false
+        if (held === request) held = null
+      }
+      // An expired hold is the very next wait: no interval, no extra timer.
+      if (again && !stopped) void step()
+    }
+
+    const onVisibility = (): void => {
+      if (document.hidden) {
+        held?.abort()
+        return
+      }
+      void step()
+    }
+
+    document.addEventListener('visibilitychange', onVisibility)
+    void step()
+
+    return () => {
+      stopped = true
+      held?.abort()
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [page, settings.telegram])
 
   /**
    * REPLIES asks for options; the WebView owns the request. A failure (timeout,
@@ -277,7 +433,7 @@ export default function App() {
               console.warn('[teleglass] the read mark was not saved:', err)
               page.applyUnread(chatId, mode === 'quick' ? undefined : messageId)
             })
-            .finally(() => void reloadFeed())
+            .finally(() => void reloadFeed(false))
         })
         .catch((err: unknown) => {
           // No text in the log: the reply is the user's, not diagnostics.
@@ -286,7 +442,7 @@ export default function App() {
           // of OFFLINE, whose only action is a retry that cannot work.
           const gone = err instanceof AuthError && (err.status === 400 || err.status === 404)
           page.applySend({ chatId, messageId, ok: false, gone })
-          if (gone) void reloadFeed()
+          if (gone) void reloadFeed(false)
         })
     })
     return () => page.onSend(null)
@@ -409,7 +565,7 @@ export default function App() {
               console.warn('[teleglass] the read mark was not saved:', err)
               page.applyUnread(chatId, messageId)
             })
-            .finally(() => void reloadFeed())
+            .finally(() => void reloadFeed(false))
           // The meeting is read from the words of this recording, every time:
           // a voice reply never inherits a window from the incoming message.
           void proposeMeeting(chatId, messageId, text, audio)
@@ -418,7 +574,7 @@ export default function App() {
           console.warn('[teleglass] the voice message was not sent:', err)
           const gone = err instanceof AuthError && (err.status === 400 || err.status === 404)
           page.applySend({ chatId, messageId, ok: false, gone })
-          if (gone) void reloadFeed()
+          if (gone) void reloadFeed(false)
         })
     })
     return () => page.onSendVoice(null)
@@ -436,7 +592,8 @@ export default function App() {
         // the server's list as the truth.
         console.warn('[teleglass] the read mark was not saved:', err)
         page.applyUnread(chatId, messageId)
-        void reloadFeed()
+        // A correction, not a refresh the user asked for: the row order stays.
+        void reloadFeed(false)
       })
     })
     return () => page.onMark(null)

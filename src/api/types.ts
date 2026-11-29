@@ -171,6 +171,22 @@ export interface Api {
   /** Chats offered for selection in T1. */
   chats(): Promise<ChatSummary[]>
   /**
+   * The feed's long-poll (v0.8.6). The backend holds the request until Telegram
+   * reports a change after `version`, or answers `{ changed: false }` when its own
+   * hold expires; the caller then asks `chats()` for the list. Only the fact and
+   * the counter travel through here — never a chat, never a message.
+   *
+   * `version` is a counter, not a clock: a browser and a backend disagree on time,
+   * and a stamp from the wrong clock loses events silently (T8.1). The caller
+   * keeps the last `version` it received and adopts it on every answer, so a
+   * restarted backend (count back at 0) does not leave the two out of step.
+   * `signal` cancels the held request when the page unmounts or hides.
+   */
+  waitForChange(
+    version: number,
+    signal?: AbortSignal,
+  ): Promise<{ changed: boolean; version: number }>
+  /**
    * The newest messages of the dialog's unread window, oldest first. The glasses
    * show the last `unread` incoming ones, so the WebView trims here instead of
    * asking the backend for a per-device count.

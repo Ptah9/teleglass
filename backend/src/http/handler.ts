@@ -37,6 +37,12 @@ export interface IncomingRequest {
   path: string
   headers: Record<string, string | string[] | undefined>
   body: string
+  /**
+   * Gone when the client hangs up. Only the held routes use it today: a wait
+   * released by the socket is what keeps a departed WebView from owning the
+   * session's single waiting slot until its timer fires.
+   */
+  signal?: AbortSignal
 }
 
 export interface OutgoingResponse {
@@ -115,6 +121,17 @@ async function dispatch(
 
     const chatId = messagesPath(path)
     if (chatId !== null) return json(200, await deps.auth.messages(token, chatId))
+
+    // The feed waits here instead of asking on a timer. The hold is inside the
+    // service (25 s), so this route returns a body, not an event stream. The
+    // signal is the socket: a closed tab releases the hold at once (T8.1).
+    if (path === '/chats/wait') {
+      if (!token) throw new ContractError('unknown', 401)
+      return json(
+        200,
+        await deps.auth.waitForChange(token, versionOf(request.path), request.signal),
+      )
+    }
   }
 
   if (method === 'DELETE' && path === '/google') {
@@ -342,10 +359,22 @@ function html(status: number, body: string): OutgoingResponse {
   }
 }
 
-/** `/google/start` and `/google/callback` are the only routes with a query. */
+/** The routes with a query: the Google OAuth pair and the feed's `version`. */
 function queryOf(raw: string): URLSearchParams {
   const index = raw.indexOf('?')
   return new URLSearchParams(index < 0 ? '' : raw.slice(index + 1))
+}
+
+/**
+ * `GET /chats/wait?version=<n>`: the counter the phone has seen. A missing or
+ * unreadable value is the start of the count, which only makes the first answer
+ * earlier — never a `400` that would stop the feed from watching.
+ */
+function versionOf(raw: string): number {
+  const value = queryOf(raw).get('version')
+  if (value === null) return 0
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0
 }
 
 function routePath(raw: string): string {
