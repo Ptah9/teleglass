@@ -21,6 +21,12 @@ export type AuthErrorCode =
   | 'expiredCode'
   | 'tooMany'
   | 'wrongPassword'
+  /** Telegram refused the number itself: a phone mistake, not a network one. */
+  | 'badPhone'
+  /** The half-finished login is gone on Telegram's side: start over. */
+  | 'authRestart'
+  /** The backend's api_id/api_hash are wrong: nothing the phone can fix. */
+  | 'badApiId'
   | 'network'
   | 'linkExpired'
   | 'llm'
@@ -129,6 +135,18 @@ export interface LlmModels {
   current: string
 }
 
+/** What `GET /auth/link` answers while the screen waits for the confirmation. */
+export interface LinkStatus {
+  status: 'pending' | 'connected' | 'expired'
+  /**
+   * The current one-time link. The backend reissues a token on every poll (they
+   * live ~30 s), so the screen must show this one, not the first it saw.
+   */
+  url?: string
+  /** ISO of when `url` stops working; absent together with `url`. */
+  expiresAt?: string
+}
+
 export interface Api {
   /** Where the settings screen takes Backend and LLM from. */
   health(): Promise<Health>
@@ -141,7 +159,7 @@ export interface Api {
   /** A fresh one-time link; it lives ~30 s and is single-use. */
   startLink(): Promise<Extract<AuthState, { step: 'link' }>>
   /** The screen polls this while waiting for the confirmation in Telegram. */
-  linkState(): Promise<'pending' | 'connected' | 'expired'>
+  linkState(): Promise<LinkStatus>
   logout(): Promise<void>
   /** Removes the saved Telegram session and every stored setting on the server. */
   deleteAll(): Promise<void>

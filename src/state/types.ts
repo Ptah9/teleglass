@@ -44,6 +44,8 @@ export type AppEvent =
   /**
    * The WebView fetched reply options for one message. `null`-ish (`ok: false`)
    * is an honest failure: the message keeps an empty list and the actions stay.
+   * `retry` marks a failure that is not an answer (429, lost network): the
+   * question stays open, so the next REPLIES asks again instead of giving up.
    */
   | {
       type: 'llmReplies'
@@ -54,6 +56,7 @@ export type AppEvent =
       replies: string[]
       /** The window the model asked about; null when the reply needs no calendar. */
       calendar: { from: string; to: string } | null
+      retry?: boolean
     }
   /**
    * The calendar-aware wave: zero or one more option, appended after the first
@@ -133,14 +136,18 @@ export interface MockMessage {
   /** Empty array = NO REPLIES screen. */
   replies: string[]
   /**
-   * The window the first LLM answer asked about (v0.8). It is the only source
-   * of the meeting time: the option text is never parsed, so a reply like
-   * "давай после 15:35" cannot be read as a start time.
+   * The window the first LLM answer asked about (v0.8). It belongs to the
+   * question: it feeds the calendar-aware second wave and is never copied onto
+   * the receipt, because the sent words may name another time (v0.8.4).
    */
   calendar?: { from: string; to: string }
   /** Telegram's own id inside the chat; absent for demo messages. */
   remoteId?: string
-  /** The LLM already answered (possibly with nothing). `true` = no retry loop. */
+  /**
+   * The LLM already answered (possibly with nothing). `true` = no retry loop.
+   * A request that failed for a reason that may pass (429, network) leaves it
+   * false on purpose: the next REPLIES asks again.
+   */
   repliesReady?: boolean
   /** The first wave is requested and has not arrived yet: the "thinking" row. */
   repliesPending?: boolean
@@ -172,6 +179,19 @@ export type FeedStatus = 'demo' | 'loading' | 'ready' | 'error'
  */
 export type HeardVariant = 'ok' | 'error'
 
+/**
+ * What SENT shows. A meeting screen keeps it: the chat name it needs may have
+ * already left the feed (answering is what removed it), and a window that has
+ * gone stale by the tap must step back to the same receipt.
+ */
+export interface SentReceipt {
+  reply: string
+  at: string
+  person?: string
+  /** The receipt is for a voice note: the body is a word, not the text. */
+  voice?: boolean
+}
+
 export type Screen =
   | { kind: 'chats' }
   | { kind: 'chat'; chatId: string; msgIndex: number }
@@ -187,6 +207,8 @@ export type Screen =
       messageId: string
       from: string
       to: string
+      /** SENT is one double tap away (ux-flow § ВСТРЕЧА?): the receipt travels. */
+      receipt: SentReceipt
     }
   /** `events.insert` is in flight; like SENDING, no gestures. */
   | {
@@ -195,6 +217,7 @@ export type Screen =
       messageId: string
       from: string
       to: string
+      receipt: SentReceipt
     }
   /** EVENT CREATED / NOT CREATED; `ok: false` keeps the window for a retry. */
   | {
@@ -203,6 +226,7 @@ export type Screen =
       messageId: string
       from: string
       to: string
+      receipt: SentReceipt
       ok: boolean
     }
   | {
@@ -243,7 +267,7 @@ export type Screen =
       voiceText?: string
       startAt: number
     }
-  | {
+  | ({
       kind: 'sent'
       chatId: string
       /**
@@ -251,18 +275,14 @@ export type Screen =
        * belongs to it. Always set for a reply, empty only for a quick reply.
        */
       messageId?: string
-      reply: string
-      at: string
-      person?: string
-      /** The receipt is for a voice note: the body is a word, not the text. */
-      voice?: boolean
       /**
-       * A meeting the reply can schedule (v0.8.3): the first wave's window, or
-       * the one the voice reply named. The meet is offered here, after sending,
-       * and only a second tap writes to the calendar.
+       * A meeting the sent words name (v0.8.3). It comes from `POST /llm/window`
+       * on the text that was actually sent — never from the first wave, whose
+       * window belongs to the question and not to the answer. No answer yet, or
+       * `null`: no window, no offer.
        */
       window?: { from: string; to: string }
-    }
+    } & SentReceipt)
   | {
       kind: 'offline'
       chatId: string

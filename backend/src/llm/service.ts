@@ -34,6 +34,7 @@ import type { AuthService } from '../service.js'
 import type { GoogleApi } from '../google/service.js'
 import { hashToken } from '../tokens.js'
 import { raceTimeout } from '../timeout.js'
+import { parseMsk } from '../time.js'
 import { langOf, type PromptLang } from './lang.js'
 import {
   promptMessages,
@@ -248,6 +249,9 @@ export class LlmService implements LlmApi {
     const prepared = await this.prepare(token, sessionId, chatId, messageId, started)
     const cached = this.db.getLlmCache(prepared.cacheKey, started - CACHE_TTL_MS)
     if (cached) {
+      // A hit is a real answer: the provider may have failed a minute ago, but
+      // the LLM is serving again and `/health.llm` must stop saying `error`.
+      this.lastFailure = null
       const claim = this.claimOf(prepared.cacheKey, started)
       this.log.info('llm.ok', {
         model: prepared.model,
@@ -289,10 +293,13 @@ export class LlmService implements LlmApi {
     }
 
     const now = Date.now()
-    this.db.putLlmCache(prepared.cacheKey, answer.summary, answer.replies, now)
-    this.db.putLlmClaim(prepared.cacheKey, completion.content, JSON.stringify(prepared.prompt), now)
+    // Rows from yesterday go before the new one is written: the claim holds the
+    // prompt and the answer in clear text, and it must not outlive 24 hours even
+    // when the next successful call is what triggers the cleanup.
     this.db.deleteExpiredLlmCache(now - CACHE_TTL_MS)
     this.db.deleteExpiredLlmClaim(now - CACHE_TTL_MS)
+    this.db.putLlmCache(prepared.cacheKey, answer.summary, answer.replies, now)
+    this.db.putLlmClaim(prepared.cacheKey, completion.content, JSON.stringify(prepared.prompt), now)
     this.lastFailure = null
     this.log.info('llm.ok', {
       model: prepared.model,
@@ -327,9 +334,9 @@ export class LlmService implements LlmApi {
     const prepared = await this.prepare(token, sessionId, chatId, messageId, started)
     const claim = this.claimOf(prepared.cacheKey, started)
     if (claim === null || claim.calendar === null) return empty
-    const from = Date.parse(claim.calendar.from)
-    const to = Date.parse(claim.calendar.to)
-    if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) return empty
+    const from = parseMsk(claim.calendar.from)
+    const to = parseMsk(claim.calendar.to)
+    if (from === null || to === null || to <= from) return empty
     // Outside the week the freeBusy cache covers there used to be no data at
     // all, and the second call died with the options the first one gave. A
     // near enough window is asked for by day instead; the weekly cache stays
@@ -354,13 +361,18 @@ export class LlmService implements LlmApi {
     if (busy === null) return empty
 
     // A failed day query leaves the weekly busy, which says nothing about that
-    // day: then there is no free moment to offer either, or the model would
-    // fill the gap with an invented hour.
-    const freeFromMs = !inWeek && day === null ? null : freeFrom(busy, to, range.end)
+    // day: then the window has no data at all — neither a free moment to offer
+    // nor a right to call it free. The same holds when the window ends after the
+    // day the query covered (23:30 → 00:30): the last half hour is unseen.
+    const busyKnown = inWeek || (day !== null && to <= range.end)
+    const freeFromMs = busyKnown ? freeFrom(busy, to, range.end) : null
     const messages: ChatMessage[] = [
       ...claim.prompt,
       { role: 'assistant', content: claim.raw },
-      { role: 'user', content: calendarUserMessage(busy, events ?? [], from, to, freeFromMs) },
+      {
+        role: 'user',
+        content: calendarUserMessage(busy, events ?? [], from, to, freeFromMs, busyKnown),
+      },
     ]
 
     const client = this.injected ?? createOpenAiClient(this.baseUrl(), apiKey)
@@ -671,8 +683,9 @@ function cacheKeyOf(
 
 /**
  * Strict schema, then cleanup: the model may still number the options or wrap
- * them in quotes despite the prompt. One or two usable options; anything else
- * is `null` — one retry, then an honest failure.
+ * them in quotes despite the prompt. One to three usable options, the first two
+ * are kept: the prompt names four intents, so three is verbose, not broken.
+ * Anything else is `null` — one retry, then an honest failure.
  */
 export function parseAnswer(content: string, long: boolean): LlmReply | null {
   const raw = stripFence(content)
@@ -690,7 +703,11 @@ export function parseAnswer(content: string, long: boolean): LlmReply | null {
   // A short message has no summary by design: a model that omits the key must
   // not cost the user good options.
   if (long && typeof body.summary !== 'string') return null
-  const replies = cleanReplies(body.replies, 1, 2)
+  // The prompt lists four intents; a model that answers three or four is
+  // verbose, not broken. The first two are shown and the answer survives — a
+  // 502 over extra options costs the person their reply.
+  const accepted = cleanReplies(body.replies, 1, 4)
+  const replies = accepted === null ? null : accepted.slice(0, 2)
   if (replies === null) return null
 
   const summary = long
@@ -751,9 +768,9 @@ function parseCalendar(value: unknown): LlmReply['calendar'] {
   const from = (value as { from?: unknown }).from
   const to = (value as { to?: unknown }).to
   if (typeof from !== 'string' || typeof to !== 'string') return null
-  const fromMs = Date.parse(from)
-  const toMs = Date.parse(to)
-  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs) return null
+  const fromMs = parseMsk(from)
+  const toMs = parseMsk(to)
+  if (fromMs === null || toMs === null || toMs <= fromMs) return null
   return { from, to }
 }
 
@@ -785,9 +802,9 @@ function parseWindowAnswer(
   const body = parsed as { from?: unknown; to?: unknown; window?: unknown }
   if (body.window === null) return null
   if (typeof body.from !== 'string' || typeof body.to !== 'string') return null
-  const from = Date.parse(body.from)
-  const to = Date.parse(body.to)
-  if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) return null
+  const from = parseMsk(body.from)
+  const to = parseMsk(body.to)
+  if (from === null || to === null || to <= from) return null
   if (from <= nowMs) return null
   if (to - from > MAX_WINDOW_MS) return null
   if (from - nowMs > MAX_WINDOW_AHEAD_MS) return null

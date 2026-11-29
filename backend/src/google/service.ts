@@ -20,6 +20,7 @@ import { decrypt, encrypt } from '../crypto.js'
 import type { Db } from '../db.js'
 import type { Logger } from '../log.js'
 import type { AuthService } from '../service.js'
+import { parseMsk } from '../time.js'
 
 /** Exactly the scopes a week of free/busy, the calendar list and an event insert need. */
 export const GOOGLE_SCOPES = [
@@ -176,6 +177,8 @@ export class GoogleService implements GoogleApi {
   private readonly states = new Map<string, StateEntry>()
   private readonly access = new Map<string, AccessEntry>()
   private readonly week = new Map<string, { expiresAt: number; busy: WeekBusy }>()
+  /** In-flight refreshes: the week and the events of wave two ask together. */
+  private readonly refreshing = new Map<string, Promise<string | null>>()
   /** Set after `invalid_grant`: the row is gone, but T3 must ask to reconnect. */
   private readonly needsAuth = new Set<string>()
 
@@ -275,9 +278,14 @@ export class GoogleService implements GoogleApi {
     if (this.needsAuth.has(sessionId)) return { ...empty, needsAuth: true }
     const row = this.db.getGoogleAuth(sessionId)
     if (row === null) return empty
+    const expiresAt = row.connected_at + REFRESH_TTL_MS
+    // `expiresAt` is when a Testing app's refresh token dies; a published app
+    // renews it. So it is shown, not enforced: the grant is dead when Google
+    // says `invalid_grant` (then `needsAuth` is set), not when a week passed —
+    // otherwise T3 asks to reconnect while the calendar still works.
     return {
       connected: true,
-      expiresAt: new Date(row.connected_at + REFRESH_TTL_MS).toISOString(),
+      expiresAt: new Date(expiresAt).toISOString(),
       scopes: splitScopes(row.scopes),
     }
   }
@@ -321,8 +329,8 @@ export class GoogleService implements GoogleApi {
     let min = bounds.from
     let max = bounds.to
     if (from !== null || to !== null) {
-      const parsedFrom = parseDate(from)
-      const parsedTo = parseDate(to)
+      const parsedFrom = parseMsk(from)
+      const parsedTo = parseMsk(to)
       if (parsedFrom === null || parsedTo === null || parsedTo <= parsedFrom) {
         throw new ContractError('unknown', 400)
       }
@@ -488,8 +496,8 @@ export class GoogleService implements GoogleApi {
 
   async createEvent(token: string | null, input: EventInput): Promise<CreatedEvent> {
     const sessionId = this.requireSession(token)
-    const from = parseDate(input.from)
-    const to = parseDate(input.to)
+    const from = parseMsk(input.from)
+    const to = parseMsk(input.to)
     if (from === null || to === null || to <= from) throw new ContractError('unknown', 400)
 
     const accessToken = await this.accessToken(sessionId)
@@ -499,11 +507,15 @@ export class GoogleService implements GoogleApi {
       throw new ContractError('unknown', 502)
     }
 
-    // The window string is part of the id on purpose: the same message and the
-    // same requested hour is one meeting, whatever else the user does.
-    const uid = eventUid(input.chatId, input.messageId, input.from)
+    // The window is part of the id on purpose: the same message and the same
+    // requested hour is one meeting, whatever else the user does. It travels as
+    // epoch milliseconds so the same hour written as `+03:00` or `Z` matches.
+    const uid = eventUid(input.chatId, input.messageId, from)
     const summary = eventTitle(input.title)
     const event = await this.insertEvent(accessToken, uid, summary, from, to)
+    // The week cache was filled before this meeting existed; keeping it would
+    // keep telling the user "free" about a slot that is now taken.
+    this.week.delete(sessionId)
     if (event !== null) return event
 
     // 409 means the first tap already created it. Google does not return the
@@ -604,11 +616,30 @@ export class GoogleService implements GoogleApi {
     })
   }
 
-  /** A fresh access token from the encrypted refresh token, or null. */
+  /**
+   * A fresh access token from the encrypted refresh token, or null. Concurrent
+   * callers share one refresh: Google rotates the refresh token, so two parallel
+   * exchanges would hand the loser `invalid_grant` and a false "reconnect".
+   */
   private async accessToken(sessionId: string): Promise<string | null> {
     const cached = this.access.get(sessionId)
     if (cached && cached.expiresAt - ACCESS_SKEW_MS > Date.now()) return cached.token
 
+    const pending = this.refreshing.get(sessionId)
+    if (pending) return pending
+
+    const refresh = this.refreshAccess(sessionId)
+    this.refreshing.set(sessionId, refresh)
+    try {
+      return await refresh
+    } finally {
+      // A settled promise must not answer the next hour from the map: a failed
+      // refresh would otherwise keep failing without asking Google again.
+      this.refreshing.delete(sessionId)
+    }
+  }
+
+  private async refreshAccess(sessionId: string): Promise<string | null> {
     const row = this.db.getGoogleAuth(sessionId)
     if (row === null) return null
     let refresh: string
@@ -670,10 +701,15 @@ export class GoogleService implements GoogleApi {
     const url = `${CALENDAR_LIST_URL}?maxResults=250&minAccessRole=freeBusyReader`
     const body = await this.getJson(url, accessToken, 'list')
     const items = Array.isArray((body as { items?: unknown }).items)
-      ? ((body as { items: Array<{ id?: unknown; summary?: unknown }> }).items)
+      ? ((body as { items: Array<{ id?: unknown; summary?: unknown; primary?: unknown }> }).items)
       : []
     const calendars: CalendarRef[] = [{ id: 'primary', name: '' }]
     for (const item of items) {
+      // `calendarList` returns primary a second time with the account's own
+      // address as `id` and the owner's name as `summary`: polling both would
+      // ask the same calendar twice (duplicate intervals, half the slots) and
+      // hand the account name to the prompt. The first entry already is it.
+      if (item.primary === true) continue
       if (typeof item.id !== 'string' || item.id.length === 0) continue
       if (calendars.some((calendar) => calendar.id === item.id)) continue
       calendars.push({
@@ -766,13 +802,23 @@ function mergeBusy(body: unknown): Interval[] {
   // understand, and reporting it as "free" is exactly the lie the product
   // forbids. Throwing makes `busyWeek` answer `null` instead.
   if (!calendars || typeof calendars !== 'object') throw new Error('shape')
+  const answers = Object.values(calendars as Record<string, unknown>)
+  // Every request carries at least `primary`, so an empty map is a shape we do
+  // not understand, not a free week.
+  if (answers.length === 0) throw new Error('shape')
   const spans: Interval[] = []
-  for (const value of Object.values(calendars as Record<string, unknown>)) {
-    const busy = (value as { busy?: unknown }).busy
+  for (const value of answers) {
+    const { busy, errors } = value as { busy?: unknown; errors?: unknown }
+    // A calendar we may not read comes back as `errors` and no `busy`. Skipping
+    // it would turn "no rights" into "free", which is the one lie the product
+    // forbids; throwing makes the whole week `null` instead.
+    if (errors !== undefined && errors !== null) {
+      if (!Array.isArray(errors) || errors.length > 0) throw new Error('errors')
+    }
     if (!Array.isArray(busy)) continue
     for (const entry of busy) {
-      const start = parseDate((entry as { start?: unknown }).start)
-      const end = parseDate((entry as { end?: unknown }).end)
+      const start = parseMsk((entry as { start?: unknown }).start)
+      const end = parseMsk((entry as { end?: unknown }).end)
       if (start === null || end === null) continue
       // A 10-minute gap is noise in a week view.
       if (end - start < MIN_INTERVAL_MS) continue
@@ -793,20 +839,14 @@ function mergeBusy(body: unknown): Interval[] {
   return merged
 }
 
-function parseDate(value: unknown): number | null {
-  if (typeof value !== 'string' || value.length === 0) return null
-  const parsed = Date.parse(value)
-  return Number.isFinite(parsed) ? parsed : null
-}
-
 /**
  * The id that makes a repeated tap harmless: Google refuses a second event with
- * the same `iCalUID` with 409, and the window string travels with it so a
- * different hour is a different meeting.
+ * the same `iCalUID` with 409. The window is canonicalised to epoch
+ * milliseconds, so `+03:00` and `Z` for the same hour are the same meeting.
  */
-function eventUid(chatId: string, messageId: string, from: string): string {
+function eventUid(chatId: string, messageId: string, fromMs: number): string {
   return createHash('sha256')
-    .update(`${chatId}\u0000${messageId}\u0000${from}`, 'utf8')
+    .update(`${chatId}\u0000${messageId}\u0000${String(fromMs)}`, 'utf8')
     .digest('base64url')
 }
 

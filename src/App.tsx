@@ -194,7 +194,13 @@ export default function App() {
         })
         .catch((err: unknown) => {
           console.warn('[teleglass] replies were not generated:', err)
-          page.applyReplies(chatId, messageId, null)
+          // Flood control (429) and a lost network are not answers: closing the
+          // message on them means two 429s in a row leave REPLIES empty forever.
+          // They stay askable, so the next opening of the message tries again;
+          // a definite refusal (502, no key) is an answer and ends the question.
+          const retry =
+            err instanceof AuthError && (err.status === 429 || err.code === 'network')
+          page.applyReplies(chatId, messageId, null, retry)
         })
     })
     return () => page.onReplies(null)
@@ -212,17 +218,16 @@ export default function App() {
         .sendReply(chatId, messageId, text)
         .then((sent) => {
           page.applySend({ chatId, messageId, ok: true, at: sent.at })
-          // The window the first wave named belongs to the message, not to the
-          // option that was actually sent: «давай в 18:20» sent 18:20, and an
-          // event at 17:20 would be the wrong meeting. One short call on the
-          // sent words replaces the window when they name another time; no
-          // words, no call, the first wave's window stays.
+          // The meeting window belongs to the words that were sent, not to the
+          // question the first wave answered (v0.8.4): «Not today, sorry» must
+          // not offer the time the model found for the incoming message. Only
+          // this answer names a window, so a `null` clears the offer instead of
+          // leaving an older one on SENT. A quick reply answers no question and
+          // asks for nothing.
           if (mode !== 'quick' && text.trim().length > 0) {
             void api
               .window(chatId, messageId, text)
-              .then((window) => {
-                if (window) page.applyEventWindow(chatId, messageId, window)
-              })
+              .then((window) => page.applyEventWindow(chatId, messageId, window))
               .catch((err: unknown) => {
                 // The sent text is the person's, not diagnostics.
                 console.warn('[teleglass] the meeting time was not re-read from the reply:', err)
@@ -339,9 +344,14 @@ export default function App() {
     ): Promise<void> => {
       try {
         const transcript = said ?? (await api.transcribe(audio, 'pcm')).text
-        if (transcript.trim().length === 0) return
-        const window = await api.window(chatId, messageId, transcript)
-        if (window) page.applyEventWindow(chatId, messageId, window)
+        // Always answered, even with nothing: a voice note that names no time
+        // leaves no offer on the receipt, and nothing from an older attempt
+        // survives. There is no first wave to inherit a window from (v0.8.4).
+        const window =
+          transcript.trim().length === 0
+            ? null
+            : await api.window(chatId, messageId, transcript)
+        page.applyEventWindow(chatId, messageId, window)
       } catch (err: unknown) {
         // The words themselves are never logged; only the fact of a failure.
         console.warn('[teleglass] the meeting time was not found in the voice reply:', err)
@@ -367,12 +377,9 @@ export default function App() {
               page.applyUnread(chatId, messageId)
             })
             .finally(() => void reloadFeed())
-          // Only when the first wave did not already name a window: that offer
-          // is on the receipt and needs no second opinion.
-          const screen = page.state().screen
-          if (screen.kind === 'sent' && screen.messageId === messageId && !screen.window) {
-            void proposeMeeting(chatId, messageId, text, audio)
-          }
+          // The meeting is read from the words of this recording, every time:
+          // a voice reply never inherits a window from the incoming message.
+          void proposeMeeting(chatId, messageId, text, audio)
         })
         .catch((err: unknown) => {
           console.warn('[teleglass] the voice message was not sent:', err)

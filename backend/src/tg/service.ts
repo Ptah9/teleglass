@@ -39,6 +39,9 @@ import { isNetworkError, isSessionDead, loggableError, toContractError } from '.
 const PENDING_TTL_MS = 15 * 60_000
 /** The link expires in ~30 s; the pending client lives longer to reissue it. */
 const LINK_DONE_MS = 2 * 60_000
+/** The shown login link is kept until this close to its expiry, so it does not
+ *  change on screen every poll. Telegram rotates the token on its own cadence. */
+const LINK_KEEP_MS = 10_000
 /** One Telegram call must finish well inside the WebView's 10 s timeout. */
 const CALL_MS = 8_000
 const CONNECT_MS = 7_000
@@ -280,8 +283,11 @@ export class TelegramAuthService implements AuthService {
         const contract = toContractError(err, 'auth')
         // An expired code cannot be retried with the same hash: drop the pending
         // entry so the next `sendCode` starts a fresh one instead of calling
-        // `resendCode` forever.
-        if (contract.code === 'expiredCode') this.dropPending(pending, 'code_expired')
+        // `resendCode` forever. `authRestart` is the same story — Telegram forgot
+        // the attempt, so "start again" only works if the entry is gone (T4).
+        if (contract.code === 'expiredCode' || contract.code === 'authRestart') {
+          this.dropPending(pending, contract.code === 'authRestart' ? 'auth_restart' : 'code_expired')
+        }
         this.log.warn('auth.signIn.failed', {
           phone: maskPhone(phone),
           rpc: loggableError(err),
@@ -313,6 +319,9 @@ export class TelegramAuthService implements AuthService {
         return this.finish(pending, authorization)
       } catch (err) {
         const contract = toContractError(err, 'auth')
+        // `sendCode` would hand the same pending back as a password step, so a
+        // forgotten attempt has to be dropped here too (T4).
+        if (contract.code === 'authRestart') this.dropPending(pending, 'auth_restart')
         this.log.warn('auth.checkPassword.failed', {
           phone: maskPhone(pending.phone),
           rpc: loggableError(err),
@@ -345,7 +354,9 @@ export class TelegramAuthService implements AuthService {
         return this.wire(pending)
       } catch (err) {
         const contract = toContractError(err, 'link')
-        if (contract.code === 'linkExpired') this.dropPending(pending, 'link_failed')
+        if (contract.code === 'linkExpired' || contract.code === 'authRestart') {
+          this.dropPending(pending, 'link_failed')
+        }
         this.log.warn('auth.link.start.failed', {
           rpc: loggableError(err),
           mapped: contract.code,
@@ -367,9 +378,12 @@ export class TelegramAuthService implements AuthService {
 
       const pending = this.livePending()
       if (!pending || pending.step !== 'link') return { status: 'expired' }
-      if (pending.tokenExpiresAt <= Date.now()) return { status: 'expired' }
 
       try {
+        // The RPC comes first, deliberately. `exportLoginToken` is both "issue a
+        // link" and "did the human confirm it", so a link that went stale while
+        // the phone was in Telegram is still a login that just completed: the
+        // expiry check above this call used to turn that into `expired` (T4).
         await this.connect(pending.client)
         const outcome = await this.exportLoginToken(pending)
         if (outcome.kind === 'completed') {
@@ -378,10 +392,16 @@ export class TelegramAuthService implements AuthService {
           this.linkDone = { token: issued ?? '', at: Date.now() }
           return issued ? { status: 'connected', token: issued } : { status: 'connected' }
         }
-        return { status: 'pending' }
+        return this.pendingLink(pending)
       } catch (err) {
         const contract = toContractError(err, 'link')
-        if (contract.code === 'linkExpired') return { status: 'expired' }
+        if (contract.code === 'linkExpired' || contract.code === 'authRestart') {
+          // The server does not honour this entry any more: drop it, so the
+          // "get a new link" button starts a fresh one instead of polling a dead
+          // pending forever (T4).
+          this.dropPending(pending, 'link_expired')
+          return { status: 'expired' }
+        }
         this.log.warn('auth.link.poll.failed', {
           rpc: loggableError(err),
           mapped: contract.code,
@@ -406,9 +426,20 @@ export class TelegramAuthService implements AuthService {
       }),
     )
     if (result instanceof Api.auth.LoginToken) {
-      pending.tokenUrl = `tg://login?token=${result.token.toString('base64url')}`
-      pending.tokenExpiresAt = result.expires * 1000
-      this.savePending(pending)
+      // Telegram returns a fresh token on every call, but the phone polls every
+      // two seconds: replacing the link each time makes it change on screen and
+      // the countdown never ticks. Keep the shown link until it is about to die;
+      // the RPC still runs, because it is also the "did the human confirm it"
+      // check.
+      const fresh =
+        `tg://login?token=${result.token.toString('base64url')}`
+      const shownAlive =
+        pending.tokenUrl !== undefined && pending.tokenExpiresAt - Date.now() > LINK_KEEP_MS
+      if (!shownAlive) {
+        pending.tokenUrl = fresh
+        pending.tokenExpiresAt = result.expires * 1000
+        this.savePending(pending)
+      }
       return { kind: 'link' }
     }
     if (result instanceof Api.auth.LoginTokenSuccess) {
@@ -439,7 +470,7 @@ export class TelegramAuthService implements AuthService {
         if (raced.timedOut) throw new ContractError('network', 502)
         const result = raced.value
         if (result instanceof Api.auth.LoggedOut && result.futureAuthToken) {
-          this.db.addFutureToken(result.futureAuthToken.toString('base64'), session.id, Date.now())
+          this.rememberFutureToken(result.futureAuthToken.toString('base64'), session.id)
         }
       } catch (err) {
         if (isNetworkError(err) || (err instanceof ContractError && err.code === 'network')) {
@@ -964,7 +995,10 @@ export class TelegramAuthService implements AuthService {
       return this.afterSentCode(pending, sent)
     } catch (err) {
       const contract = toContractError(err, 'auth')
-      if (contract.code === 'expiredCode') this.dropPending(pending, 'resend_expired')
+      // Same as a failed sign-in: a hash Telegram forgot cannot be resent.
+      if (contract.code === 'expiredCode' || contract.code === 'authRestart') {
+        this.dropPending(pending, contract.code === 'authRestart' ? 'auth_restart' : 'resend_expired')
+      }
       this.log.warn('auth.resendCode.failed', {
         phone: maskPhone(pending.phone),
         rpc: loggableError(err),
@@ -1007,9 +1041,16 @@ export class TelegramAuthService implements AuthService {
   }
 
   private codeSettings(): Api.CodeSettings {
-    const logoutTokens = this.db
-      .futureTokens(20)
-      .map((token) => Buffer.from(token, 'base64'))
+    // Telegram only accepts the tokens themselves, not their hashes: decrypt
+    // what `rememberFutureToken` stored. A blob that no longer decrypts (an old
+    // key) is skipped, and the login simply asks for a code.
+    const logoutTokens = this.db.futureTokens(20).flatMap((row) => {
+      try {
+        return [Buffer.from(decrypt(row.enc, this.config.encKey, `future:${row.hash}`), 'base64')]
+      } catch {
+        return []
+      }
+    })
     return new Api.CodeSettings({
       allowFlashcall: false,
       currentNumber: false,
@@ -1017,6 +1058,22 @@ export class TelegramAuthService implements AuthService {
       allowMissedCall: false,
       ...(logoutTokens.length > 0 ? { logoutTokens } : {}),
     })
+  }
+
+  /**
+   * A future auth token is what lets the next login skip the code, so it has to
+   * be replayed to Telegram verbatim — a bare hash would silently disable the
+   * shortcut. It is stored the way the session is: `sha256(token)` as the dedupe
+   * key, the token itself encrypted, neither readable from a database copy (T4).
+   */
+  private rememberFutureToken(rawToken: string, sessionId: string): void {
+    const hash = hashToken(rawToken)
+    this.db.addFutureToken(
+      hash,
+      encrypt(rawToken, this.config.encKey, `future:${hash}`),
+      sessionId,
+      Date.now(),
+    )
   }
 
   private finish(pending: Pending, authorization: Api.auth.TypeAuthorization): AuthState {
@@ -1045,11 +1102,7 @@ export class TelegramAuthService implements AuthService {
     this.db.putAuthToken(bearer.hash, sessionId, Date.now())
 
     if (authorization.futureAuthToken) {
-      this.db.addFutureToken(
-        authorization.futureAuthToken.toString('base64'),
-        sessionId,
-        Date.now(),
-      )
+      this.rememberFutureToken(authorization.futureAuthToken.toString('base64'), sessionId)
     }
 
     this.db.deleteAllPending()
@@ -1063,6 +1116,20 @@ export class TelegramAuthService implements AuthService {
       testDc: this.config.testDc,
     })
     return { step: 'connected', token: bearer.token }
+  }
+
+  /**
+   * What the phone shows while waiting: the link this poll just issued, so the
+   * screen's countdown is always the life of the link it holds (T4). A pending
+   * login without a token (the export has not run yet) is still `pending`.
+   */
+  private pendingLink(pending: Pending): LinkState {
+    if (!pending.tokenUrl) return { status: 'pending' }
+    return {
+      status: 'pending',
+      url: pending.tokenUrl,
+      expiresAt: new Date(pending.tokenExpiresAt).toISOString(),
+    }
   }
 
   private wire(pending: Pending): AuthState {

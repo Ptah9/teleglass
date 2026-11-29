@@ -1,5 +1,5 @@
 import type { TFunc } from '../i18n'
-import { chatById, chatLabel, unreadMsgs, visibleChats } from '../state/reducer'
+import { chatById, chatLabel, personOf, unreadMsgs, visibleChats } from '../state/reducer'
 import type { AppState, Screen } from '../state/types'
 import { clipLines, cutBytes, cutChars, cutToChars, cutToPx, byteLength, lineCount, textWidth } from '../state/wrap'
 import * as LINES from '../state/limits'
@@ -439,11 +439,13 @@ function repliesView(s: AppState, t: TFunc): View {
 // ---------------------------------------------------------------------------
 
 /** `Ivan · пн 30.11 12:00–13:00` — the chat and the window, nothing invented. */
-function eventLine(s: AppState, chatId: string, from: string, to: string): string {
-  const chat = chatById(s, chatId)
-  const person = chat ? cutChars(chat.person, 40) : ''
+function eventLine(s: AppState, chatId: string, from: string, to: string, person?: string): string {
+  // The name comes from the screen first: the answer marked the chat read, and a
+  // feed refresh may already have dropped it — an empty name would print the
+  // event title as «Meeting · ».
+  const who = cutChars(personOf(s, chatId, person), 40)
   const when = eventStamp(from, to, s.lang)
-  return person.length > 0 && when.length > 0 ? `${person} · ${when}` : when || person
+  return who.length > 0 && when.length > 0 ? `${who} · ${when}` : when || who
 }
 
 function eventConfirmView(s: AppState, t: TFunc): View {
@@ -455,7 +457,7 @@ function eventConfirmView(s: AppState, t: TFunc): View {
     {
       id: 'body',
       slot: 'body',
-      content: eventLine(s, scr.chatId, scr.from, scr.to),
+      content: eventLine(s, scr.chatId, scr.from, scr.to, scr.receipt.person),
       level: LVL.body,
       capture: true,
     },
@@ -475,7 +477,7 @@ function eventSendingView(s: AppState, t: TFunc): View {
     {
       id: 'body',
       slot: 'body',
-      content: eventLine(s, scr.chatId, scr.from, scr.to),
+      content: eventLine(s, scr.chatId, scr.from, scr.to, scr.receipt.person),
       level: LVL.body,
       capture: true,
     },
@@ -499,7 +501,7 @@ function eventResultView(s: AppState, t: TFunc): View {
     {
       id: 'body',
       slot: 'body',
-      content: eventLine(s, scr.chatId, scr.from, scr.to),
+      content: eventLine(s, scr.chatId, scr.from, scr.to, scr.receipt.person),
       level: LVL.body,
       capture: true,
     },

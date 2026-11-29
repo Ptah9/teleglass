@@ -16,6 +16,7 @@ import {
 import { LlmService, parseAnswer, parseCalendarAnswer } from '../dist/llm/service.js'
 import { createOpenAiClient, LlmError } from '../dist/llm/provider.js'
 import { Logger } from '../dist/log.js'
+import { parseMsk } from '../dist/time.js'
 import { hashToken } from '../dist/tokens.js'
 
 const TOKEN = 'test-bearer-token'
@@ -309,6 +310,39 @@ test('a short message without a summary still gives its one or two replies', () 
   assert.equal(parsed.replies.length, 2)
 })
 
+test('three or four options are cut to the first two', () => {
+  // The prompt names four intents, so three or four options are the same good
+  // answer with extras: dropping them must not cost the person the whole reply.
+  const three = parseAnswer(
+    JSON.stringify({ replies: ['Да, давай.', 'Не смогу.', 'Давай в 15:00?'] }),
+    false,
+  )
+  assert.deepEqual(three?.replies, ['Да, давай.', 'Не смогу.'])
+  const four = parseAnswer(JSON.stringify({ replies: ['a', 'b', 'c', 'd'] }), false)
+  assert.deepEqual(four?.replies, ['a', 'b'])
+  // Five is past any intent list and still a broken answer.
+  assert.equal(
+    parseAnswer(JSON.stringify({ replies: ['a', 'b', 'c', 'd', 'e'] }), false),
+    null,
+  )
+  assert.equal(parseAnswer(JSON.stringify({ replies: [] }), false), null)
+})
+
+test('a model that returns three options is not a 502', async () => {
+  const three = JSON.stringify({
+    summary: '',
+    replies: ['Да, давай.', 'Не смогу.', 'Давай в 15:00?'],
+  })
+  const s = setup({ messages: [message(1, 'Привет!')], client: clientOf([three]) })
+  try {
+    const result = await s.service.replies(TOKEN, 'user:1', '1')
+    assert.deepEqual(result.replies, ['Да, давай.', 'Не смогу.'])
+    assert.equal(s.service.status(), 'ok')
+  } finally {
+    s.close()
+  }
+})
+
 test('the transcript shrinks to unread + 5 when that is smaller', async () => {
   const messages = Array.from({ length: 10 }, (_, index) => message(index + 1, `Строка ${index + 1}`))
   const client = clientOf([answer])
@@ -459,6 +493,39 @@ test('a provider refusal marks the status error until a real success', async () 
   }
 })
 
+test('a cache hit clears a provider failure: /health stops saying error', async () => {
+  let calls = 0
+  const client = {
+    async complete() {
+      calls += 1
+      if (calls > 1) throw new LlmError('timeout')
+      return { content: answer, cacheHitTokens: 0 }
+    },
+  }
+  const s = setup({
+    messages: [message(1, 'Привет!'), message(2, 'Как дела?')],
+    client,
+  })
+  try {
+    // The second message is answered and cached.
+    await s.service.replies(TOKEN, 'user:1', '2')
+    assert.equal(s.service.status(), 'ok')
+
+    // Then the provider refuses the first one.
+    await assert.rejects(s.service.replies(TOKEN, 'user:1', '1'))
+    assert.equal(s.service.status(), 'error')
+
+    // The cached answer proves the LLM works again: no provider call is made,
+    // and the thirty-second-old refusal must not keep the status red.
+    const result = await s.service.replies(TOKEN, 'user:1', '2')
+    assert.equal(result.replies.length, 2)
+    assert.equal(calls, 2)
+    assert.equal(s.service.status(), 'ok')
+  } finally {
+    s.close()
+  }
+})
+
 test('the LLM asks Telegram for read history, not only the unread block', async () => {
   const s = setup({
     messages: [message(1, 'Привет')],
@@ -601,6 +668,22 @@ test('replacing the account drops the LLM cache', () => {
       created_at: 2,
     })
     assert.equal(s.db.getLlmCache('key', 0), null)
+  } finally {
+    s.close()
+  }
+})
+
+test('a successful call drops yesterday\'s cache and claim, not only its own', async () => {
+  const s = setup({ messages: [message(1, 'Привет!')], client: clientOf([answer]) })
+  try {
+    const stale = Date.now() - 25 * 3600_000
+    s.db.putLlmCache('old-key', 'old', ['старый'], stale)
+    s.db.putLlmClaim('old-key', '{"replies":["старый"]}', '[]', stale)
+    await s.service.replies(TOKEN, 'user:1', '1')
+    // The claim is the prompt and the answer in clear; it must not sit in the
+    // database until the next *successful* call is what happens to clean it.
+    assert.equal(s.db.getLlmCache('old-key', 0), null)
+    assert.equal(s.db.getLlmClaim('old-key', 0), null)
   } finally {
     s.close()
   }
@@ -1237,7 +1320,7 @@ test('a window further than 60 days is null and asks nothing', async () => {
   }
 })
 
-test('a refused day query falls back to the weekly busy, not to silence', async () => {
+test('a refused day query says the data is missing, not that the time is free', async () => {
   const window = outOfWeekWindow(10)
   const client = clientOf([
     calendarAnswer(window, ['Да, давай.']),
@@ -1262,10 +1345,11 @@ test('a refused day query falls back to the weekly busy, not to silence', async 
       replies: ['Уточню.'],
     })
     const turn = client.calls[1].messages.at(-1).content
-    // The old busy/free text: the week says nothing about that day, and the
-    // free line cannot be invented either.
-    assert.match(turn, /^Занято: нет; всё время свободно\./)
-    assert.match(turn, /Свободного времени на неделе нет\./)
+    // The day query failed and the weekly cache does not reach that day, so
+    // nothing is known about the window. The old line here said "Занято: нет;
+    // всё время свободно" — a straight lie the spec forbids (§7).
+    assert.match(turn, /^Данных о занятости в это время нет\./)
+    assert.doesNotMatch(turn, /свободн/i)
   } finally {
     s.close()
   }
@@ -1329,6 +1413,83 @@ test('an empty transcript is null without a provider call', async () => {
   try {
     assert.equal(await s.service.window(TOKEN, 'user:1', '7', '   '), null)
     assert.equal(client.calls.length, 0)
+  } finally {
+    s.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// T5: one parser for wall-clock time. An offset-less window is Moscow on every
+// host: on a UTC server `Date.parse` would read "12:00" as 15:00 MSK and the
+// second wave would look at the wrong hour.
+// ---------------------------------------------------------------------------
+
+/** Epoch of `2026-12-01T12:00+03:00`, i.e. 09:00Z: the same number on every host. */
+const NOON_MSK = 1796115600000
+
+/** The wall clock the model writes: Moscow time without an offset. */
+function mskWall(ms) {
+  return new Date(ms + 3 * 3600_000).toISOString().slice(0, 16)
+}
+
+test('an offset-less answer window is Moscow time, not the host clock', () => {
+  const answer = parseAnswer(
+    JSON.stringify({
+      summary: '',
+      replies: ['Да.'],
+      calendar: { from: '2026-12-01T12:00', to: '2026-12-01T13:00' },
+    }),
+    false,
+  )
+  assert.ok(answer && answer.calendar)
+  // The parser keeps the model's strings; the calendar reads them by this epoch.
+  assert.equal(parseMsk(answer.calendar.from), NOON_MSK)
+  assert.equal(parseMsk(answer.calendar.to), NOON_MSK + 3600_000)
+})
+
+test('the second wave asks about the offset-less window at Moscow wall time', async () => {
+  // Tomorrow: inside the cached week and in the future, whatever the host zone.
+  const from = Date.now() + 24 * 3600_000
+  const window = { from: mskWall(from), to: mskWall(from + 3600_000) }
+  const asked = []
+  const client = clientOf([
+    calendarAnswer(window, ['Да, давай.']),
+    JSON.stringify({ replies: ['Тогда в 19:00.'] }),
+  ])
+  const s = setup({
+    messages: [message(1, 'Встретимся завтра?')],
+    client,
+    google: {
+      connected: () => true,
+      busyWeek: async () => ({ intervals: [], almostFull: false }),
+      eventsWithin: async (sessionId, fromMs, toMs) => {
+        asked.push([fromMs, toMs])
+        return []
+      },
+    },
+  })
+  try {
+    await s.service.replies(TOKEN, 'user:1', '1')
+    await s.service.calendarReplies(TOKEN, 'user:1', '1')
+    const expected = Date.parse(`${window.from}:00+03:00`)
+    assert.deepEqual(asked, [[expected, expected + 3600_000]])
+  } finally {
+    s.close()
+  }
+})
+
+test('the voice window without an offset is Moscow time too', async () => {
+  const from = Date.now() + 24 * 3600_000
+  const window = { from: mskWall(from), to: mskWall(from + 3600_000) }
+  const client = clientOf([JSON.stringify(window)])
+  const s = setup({ client })
+  try {
+    const answer = await s.service.window(TOKEN, 'user:1', '7', 'давай завтра в двенадцать')
+    const expected = Date.parse(`${window.from}:00+03:00`)
+    assert.deepEqual(answer, {
+      from: new Date(expected).toISOString(),
+      to: new Date(expected + 3600_000).toISOString(),
+    })
   } finally {
     s.close()
   }

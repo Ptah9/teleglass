@@ -9,7 +9,9 @@
  * instance that owns the auth key, so a restarted backend cannot continue it.
  *
  * `future_token` outlives `session` on purpose: the whole point of a future
- * auth token is logging in again without the code after a logout.
+ * auth token is logging in again without the code after a logout. The row keeps
+ * only `sha256(token)` as its key and the token encrypted, so a database copy
+ * cannot be replayed against Telegram.
  */
 
 import { mkdirSync } from 'node:fs'
@@ -58,6 +60,24 @@ export interface GoogleAuthRow {
   connected_at: number
 }
 
+/**
+ * One stored future auth token: `hash` is `sha256(token)` and identifies the
+ * token, `enc` is the token itself, encrypted by the caller because this layer
+ * has no key (the same rule as `enc_session`).
+ */
+export interface FutureTokenRow {
+  hash: string
+  enc: string
+}
+
+const FUTURE_TOKEN_SCHEMA = `
+CREATE TABLE IF NOT EXISTS future_token (
+  token_hash TEXT PRIMARY KEY,
+  token_enc TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);`
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS session (
   id TEXT PRIMARY KEY,
@@ -92,11 +112,7 @@ CREATE TABLE IF NOT EXISTS llm_key (
   updated_at INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS future_token (
-  token TEXT PRIMARY KEY,
-  session_id TEXT NOT NULL,
-  created_at INTEGER NOT NULL
-);
+${FUTURE_TOKEN_SCHEMA}
 
 CREATE TABLE IF NOT EXISTS pending (
   id TEXT PRIMARY KEY,
@@ -139,6 +155,13 @@ CREATE TABLE IF NOT EXISTS llm_claim (
 );
 `
 
+/**
+ * A transcript of someone's voice note is text the account produced, not a log:
+ * it is useful while the message is fresh and pointless after a week. Purged on
+ * write, so the table cannot grow without a bound (T4).
+ */
+const STT_TTL_MS = 7 * 24 * 60 * 60_000
+
 export class Db {
   private readonly db: DatabaseSync
   private closed = false
@@ -153,12 +176,29 @@ export class Db {
       this.db.exec('PRAGMA synchronous = NORMAL')
     }
     this.db.exec(SCHEMA)
+    this.dropLegacyFutureTokens()
   }
 
   close(): void {
     if (this.closed) return
     this.closed = true
     this.db.close()
+  }
+
+  /**
+   * `future_token` used to keep the token itself. A row cannot be rehashed in
+   * place, and a future auth token is only a shortcut for the next login: the
+   * table is dropped and recreated on the first start with the new schema, so no
+   * plaintext token survives the upgrade. Losing those rows costs one code entry
+   * and nothing else (T4).
+   */
+  private dropLegacyFutureTokens(): void {
+    const columns = this.db.prepare('PRAGMA table_info(future_token)').all() as unknown as Array<{
+      name: string
+    }>
+    if (columns.some((column) => column.name === 'token_hash')) return
+    this.db.exec('DROP TABLE future_token')
+    this.db.exec(FUTURE_TOKEN_SCHEMA)
   }
 
   // ---- session -----------------------------------------------------------
@@ -174,6 +214,11 @@ export class Db {
         this.db.prepare('DELETE FROM google_auth WHERE session_id = ?').run(other.id)
       }
       this.db.prepare('DELETE FROM session WHERE id <> ?').run(row.id)
+      // The previous account's settings are the previous account's: `deleteSession`
+      // always dropped them, and a replacement that kept them would leave a
+      // stranger's chat list and tone in the file (and on the next login, if an
+      // id ever repeated) (T4).
+      this.db.prepare('DELETE FROM settings WHERE session_id <> ?').run(row.id)
       if (others.length > 0) {
         // Replacing the account must not leave another login's message text in
         // the LLM cache or the prompt replay; `deleteSession` makes the same
@@ -385,8 +430,8 @@ export class Db {
 
   /**
    * One voice message is recognized once: `chatId + messageId` identifies the
-   * recording, and the transcript does not change under it. There is no TTL —
-   * a recording is immutable, and the rows die with the account.
+   * recording, and the transcript does not change under it. Rows older than
+   * `STT_TTL_MS` are dropped on every write, and the rest die with the account.
    */
   getSttCache(chatId: string, messageId: string): { text: string; seconds: number } | null {
     const row = this.db
@@ -412,6 +457,7 @@ export class Db {
            created_at = excluded.created_at`,
       )
       .run(chatId, messageId, text, Math.max(0, Math.round(seconds)), now)
+    this.db.prepare('DELETE FROM stt_cache WHERE created_at < ?').run(now - STT_TTL_MS)
   }
 
   // ---- Google grant ------------------------------------------------------
@@ -478,27 +524,32 @@ export class Db {
 
   // ---- future auth tokens ------------------------------------------------
 
-  addFutureToken(token: string, sessionId: string, now: number): void {
+  addFutureToken(hash: string, enc: string, sessionId: string, now: number): void {
     this.transaction(() => {
       this.db
-        .prepare('INSERT OR REPLACE INTO future_token (token, session_id, created_at) VALUES (?, ?, ?)')
-        .run(token, sessionId, now)
+        .prepare(
+          'INSERT OR REPLACE INTO future_token (token_hash, token_enc, session_id, created_at) VALUES (?, ?, ?, ?)',
+        )
+        .run(hash, enc, sessionId, now)
       // The server keeps at most 20; old ones are evicted.
       this.db
         .prepare(
-          `DELETE FROM future_token WHERE token NOT IN (
-             SELECT token FROM future_token ORDER BY created_at DESC, rowid DESC LIMIT 20
+          `DELETE FROM future_token WHERE token_hash NOT IN (
+             SELECT token_hash FROM future_token ORDER BY created_at DESC, rowid DESC LIMIT 20
            )`,
         )
         .run()
     })
   }
 
-  futureTokens(limit = 20): string[] {
+  /** Newest first: `hash` identifies the row, `enc` is what the caller decrypts. */
+  futureTokens(limit = 20): FutureTokenRow[] {
     const rows = this.db
-      .prepare('SELECT token FROM future_token ORDER BY created_at DESC, rowid DESC LIMIT ?')
-      .all(limit) as unknown as Array<{ token: string }>
-    return rows.map((row) => row.token)
+      .prepare(
+        'SELECT token_hash, token_enc FROM future_token ORDER BY created_at DESC, rowid DESC LIMIT ?',
+      )
+      .all(limit) as unknown as Array<{ token_hash: string; token_enc: string }>
+    return rows.map((row) => ({ hash: row.token_hash, enc: row.token_enc }))
   }
 
   // ---- whole-database cleanup -------------------------------------------

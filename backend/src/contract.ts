@@ -14,6 +14,12 @@ export type AuthErrorCode =
   | 'expiredCode'
   | 'tooMany'
   | 'wrongPassword'
+  /** Telegram refused the number itself, not the code: say so, do not blame the network. */
+  | 'badPhone'
+  /** The half-finished login is gone on Telegram's side; the human starts over. */
+  | 'authRestart'
+  /** `api_id`/`api_hash` in the backend config are wrong: a deployment problem. */
+  | 'badApiId'
   | 'network'
   | 'linkExpired'
   | 'llm'
@@ -133,6 +139,14 @@ export interface LinkState {
   status: 'pending' | 'connected' | 'expired'
   /** Issued once when the confirmation lands, so the WebView can keep it. */
   token?: string
+  /**
+   * The current `tg://login` link, sent on every `pending` poll: the backend
+   * reissues a token (they live ~30 s), and a phone that keeps the first one
+   * would wait on a dead link forever (T4).
+   */
+  url?: string
+  /** ISO of when `url` stops working. Only ever sent together with `url`. */
+  expiresAt?: string
 }
 
 /** What the WebView sends to `/stt`: raw glasses PCM or a ready WAV. */
@@ -166,6 +180,9 @@ export function isAuthErrorCode(value: unknown): value is AuthErrorCode {
     value === 'expiredCode' ||
     value === 'tooMany' ||
     value === 'wrongPassword' ||
+    value === 'badPhone' ||
+    value === 'authRestart' ||
+    value === 'badApiId' ||
     value === 'network' ||
     value === 'linkExpired' ||
     value === 'llm' ||

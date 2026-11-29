@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
+import { decrypt, encrypt } from '../dist/crypto.js'
 import { Db } from '../dist/db.js'
+import { hashToken } from '../dist/tokens.js'
 
 test('sessions, tokens and single-account replacement', () => {
   const db = new Db(':memory:')
@@ -91,12 +98,14 @@ test('pending rows are readable and clearable', () => {
 test('future auth tokens keep the newest 20', () => {
   const db = new Db(':memory:')
   try {
-    for (let i = 0; i < 25; i += 1) db.addFutureToken(`token-${i}`, 's1', i)
+    for (let i = 0; i < 25; i += 1) {
+      db.addFutureToken(hashToken(`token-${i}`), `v1:enc-${i}`, 's1', i)
+    }
     const tokens = db.futureTokens(50)
     assert.equal(tokens.length, 20)
-    assert.equal(tokens[0], 'token-24')
-    assert.equal(tokens.includes('token-5'), true)
-    assert.equal(tokens.includes('token-4'), false)
+    assert.deepEqual(tokens[0], { hash: hashToken('token-24'), enc: 'v1:enc-24' })
+    assert.equal(tokens.some((row) => row.hash === hashToken('token-5')), true)
+    assert.equal(tokens.some((row) => row.hash === hashToken('token-4')), false)
 
     // Tokens survive the session they came from (logout must not clear them).
     db.saveSession({
@@ -136,7 +145,7 @@ test('wipeAll removes sessions, tokens, settings, llm key and pending', () => {
     db.putLlmKey('v1:x:y:z', 1)
     db.putLlmCache('cache-key', 'short', ['a', 'b', 'c'], 1)
     db.putSttCache('user:1', '10', 'words from a voice note', 1, 1)
-    db.addFutureToken('token', 's1', 1)
+    db.addFutureToken(hashToken('token'), 'v1:a:b:c', 's1', 1)
     db.putPending({
       id: 'p1',
       phone: '',
@@ -184,5 +193,130 @@ test('the LLM cache honours its TTL and does not outlive the session', () => {
     assert.equal(db.getLlmCache('k', 0), null)
   } finally {
     db.close()
+  }
+})
+
+test('a replacing login does not inherit the previous settings', () => {
+  const db = new Db(':memory:')
+  try {
+    const row = (id) => ({
+      id,
+      user_id: id,
+      first_name: '',
+      username: '',
+      enc_session: 'v1:a:b:c',
+      test_dc: 0,
+      created_at: 1,
+    })
+    db.saveSession(row('s1'))
+    db.putSettings(
+      's1',
+      { lang: 'ru', quickReply: 'ok', tone: 'short', selectedChats: ['user:1'], llmModel: 'm' },
+      1,
+    )
+    // A row no session points at any more: the bulk delete has to catch it too.
+    db.putSettings(
+      'ghost',
+      { lang: 'en', quickReply: '', tone: '', selectedChats: null, llmModel: '' },
+      1,
+    )
+
+    db.saveSession(row('s2'))
+    // `deleteSession` drops them, so replacing the account must drop them too.
+    assert.equal(db.getSettings('s1'), null)
+    assert.equal(db.getSettings('ghost'), null)
+
+    db.putSettings(
+      's2',
+      { lang: 'en', quickReply: 'hi', tone: 'warm', selectedChats: null, llmModel: 'm' },
+      2,
+    )
+    // Saving the same session again keeps its own settings.
+    db.saveSession(row('s2'))
+    assert.equal(db.getSettings('s2')?.lang, 'en')
+  } finally {
+    db.close()
+  }
+})
+
+test('stt_cache drops transcripts older than a week on write', () => {
+  const db = new Db(':memory:')
+  try {
+    const week = 7 * 24 * 60 * 60_000
+    db.putSttCache('chat', '1', 'old words', 2, 1_000)
+    db.putSttCache('chat', '2', 'fresh words', 2, 1_000 + week + 1)
+    // Written with `now` past the TTL of the first row: it goes, the new one stays.
+    assert.equal(db.getSttCache('chat', '1'), null)
+    assert.equal(db.getSttCache('chat', '2')?.text, 'fresh words')
+  } finally {
+    db.close()
+  }
+})
+
+test('a future auth token is stored as a hash plus ciphertext, never plain', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'teleglass-future-'))
+  const file = join(dir, 'db.sqlite')
+  const key = randomBytes(32)
+  const raw = 'FUTURE-TOKEN-PLAINTEXT-MARKER-7b3d'
+  const hash = hashToken(raw)
+  try {
+    const db = new Db(file)
+    db.addFutureToken(hash, encrypt(raw, key, `future:${hash}`), 's1', 1)
+    db.close()
+
+    // What the table actually holds, read without our own code in the way.
+    const direct = new DatabaseSync(file)
+    const rows = direct.prepare('SELECT token_hash, token_enc FROM future_token').all()
+    direct.close()
+    assert.equal(rows.length, 1)
+    assert.equal(JSON.stringify(rows).includes(raw), false, 'the token is in the table')
+    assert.equal(rows[0].token_hash, hash)
+
+    const reopened = new Db(file)
+    const [row] = reopened.futureTokens()
+    // The check the service does: hash the token it has, find the row, replay it.
+    assert.equal(row.hash, hashToken(raw))
+    assert.equal(decrypt(row.enc, key, `future:${hash}`), raw)
+    reopened.close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('an old plaintext future_token table is dropped, not migrated', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'teleglass-legacy-'))
+  const file = join(dir, 'db.sqlite')
+  try {
+    const legacy = new DatabaseSync(file)
+    legacy.exec(
+      `CREATE TABLE future_token (
+         token TEXT PRIMARY KEY,
+         session_id TEXT NOT NULL,
+         created_at INTEGER NOT NULL
+       )`,
+    )
+    legacy.prepare('INSERT INTO future_token (token, session_id, created_at) VALUES (?, ?, ?)').run(
+      'LEGACY-PLAINTEXT-TOKEN',
+      's1',
+      1,
+    )
+    legacy.close()
+
+    const db = new Db(file)
+    // The rows are gone: a code entry is the only thing the upgrade costs.
+    assert.deepEqual(db.futureTokens(), [])
+    db.addFutureToken(hashToken('new-token'), 'v1:a:b:c', 's2', 2)
+    assert.equal(db.futureTokens().length, 1)
+    db.close()
+
+    const direct = new DatabaseSync(file)
+    const columns = direct.prepare('PRAGMA table_info(future_token)').all()
+    direct.close()
+    assert.deepEqual(
+      columns.map((column) => column.name),
+      ['token_hash', 'token_enc', 'session_id', 'created_at'],
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })

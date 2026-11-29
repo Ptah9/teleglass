@@ -1,7 +1,16 @@
 import { makeT } from '../i18n'
 import { buildView, type View } from '../view/build'
 import { createTarget, type GlassesTarget, type MenuItem } from './adapter'
-import { anchorId, chatById, initialState, reduce, replyActionOf, unreadMsgs, visibleChats } from '../state/reducer'
+import {
+  anchorId,
+  chatById,
+  initialState,
+  personOf,
+  reduce,
+  replyActionOf,
+  unreadMsgs,
+  visibleChats,
+} from '../state/reducer'
 import { MOCK_HEARD_LONG, MOCK_HEARD_TEXT } from '../state/data'
 import type {
   AppEvent,
@@ -72,12 +81,14 @@ export interface Page {
   /**
    * The LLM answered (or refused): options for one message, `null` = failed.
    * The calendar claim travels with the answer; the WebView decides whether to
-   * ask for the second wave.
+   * ask for the second wave. `retry` marks a failure that is not an answer
+   * (429, lost network): the message stays askable instead of closing for good.
    */
   applyReplies(
     chatId: string,
     messageId: string,
     result: { summary: string; replies: string[]; calendar: { from: string; to: string } | null } | null,
+    retry?: boolean,
   ): void
   /** The calendar-aware wave: zero or one more option, appended. */
   applyCalendarReplies(chatId: string, messageId: string, replies: string[]): void
@@ -572,9 +583,10 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
       )
       return
     }
-    const chat = chatById(s, scr.chatId)
     const t = makeT(s.lang)
-    const title = t('event.title', { chat: chat?.person ?? '' })
+    // The chat may already be out of the feed (the answer marked it read), so
+    // the name travels on the confirmation and the feed is only the fallback.
+    const title = t('event.title', { chat: personOf(s, scr.chatId, scr.receipt.person) })
     eventsInFlight.add(key)
     eventHandler({
       chatId: scr.chatId,
@@ -853,6 +865,7 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
       replies: string[]
       calendar: { from: string; to: string } | null
     } | null,
+    retry = false,
   ): void {
     repliesInFlight.delete(`${chatId}#${messageId}`)
     const ok = result !== null && result.replies.length > 0
@@ -864,6 +877,7 @@ export function createPage(target: GlassesTarget, start: AppState = initialState
       summary: result?.summary ?? '',
       replies: result?.replies ?? [],
       calendar: result?.calendar ?? null,
+      ...(retry ? { retry } : {}),
     })
     if (next === s) {
       // The message left the feed while the request ran (the phone read the chat

@@ -11,6 +11,7 @@ import {
   MAX_EVENT_TITLES,
 } from '../dist/google/service.js'
 import { Logger } from '../dist/log.js'
+import { parseMsk } from '../dist/time.js'
 import { hashToken } from '../dist/tokens.js'
 
 const TOKEN = 'google-bearer-token'
@@ -845,6 +846,282 @@ test('busyRange with a broken range is null and asks nothing', async () => {
     assert.equal(await s.service.busyRange(SESSION, Number.NaN, Date.now()), null)
     assert.equal(await s.service.busyRange(SESSION, Date.now(), Date.now()), null)
     assert.equal(s.calls.length, before)
+  } finally {
+    s.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// T2: one calendar asked once, "no rights" is not "free", one meeting id per
+// hour, an offset-less window is Moscow time, a fresh meeting leaves the cache
+// empty, one refresh token exchange, and no "connected" past the grant.
+// ---------------------------------------------------------------------------
+
+/** The `freeBusy` request bodies this run sent, parsed. */
+function freeBusyBodies(calls) {
+  return calls
+    .filter((call) => call.url.includes('/freeBusy'))
+    .map((call) => JSON.parse(call.body))
+}
+
+test('the second, primary-flagged calendarList entry is skipped with its name', async () => {
+  const s = setup({
+    google: {
+      fetch(href) {
+        if (!href.includes('users/me/calendarList')) return undefined
+        return jsonResponse({
+          items: [
+            // What Google really returns: primary again, keyed by the account
+            // address and named after its owner.
+            { id: 'user@gmail.com', summary: 'Account Name', primary: true },
+            { id: 'work@example.com', summary: 'Работа' },
+          ],
+        })
+      },
+      eventList: {
+        primary: [googleEvent('Физика', '2026-12-01T12:00:00+03:00', '2026-12-01T13:00:00+03:00')],
+        'user@gmail.com': [
+          googleEvent('Дубль', '2026-12-01T12:00:00+03:00', '2026-12-01T13:00:00+03:00'),
+        ],
+      },
+    },
+  })
+  try {
+    await connect(s)
+    await s.service.busyWeek(SESSION)
+
+    // One `primary`, no account address: freeBusy is not asked twice for it.
+    const [request] = freeBusyBodies(s.calls)
+    const ids = request.items.map((item) => item.id)
+    assert.deepEqual(ids, ['primary', 'work@example.com'])
+
+    const events = await s.service.eventsWithin(
+      SESSION,
+      Date.parse(WINDOW.from),
+      Date.parse(WINDOW.to),
+    )
+    assert.deepEqual(events.map((event) => event.title), ['Физика'])
+    assert.deepEqual(events.map((event) => event.calendar), [''])
+
+    // The account's address and name never reach a request or the prompt.
+    const asked = eventQueries(s.calls).map((url) => url.pathname)
+    assert.equal(asked.length, 2)
+    for (const path of asked) assert.ok(!decodeURIComponent(path).includes('user@gmail.com'), path)
+    for (const line of s.lines) {
+      assert.ok(!line.includes('Account Name'), line)
+      assert.ok(!line.includes('user@gmail.com'), line)
+    }
+  } finally {
+    s.close()
+  }
+})
+
+test('a calendar that answered `errors` makes the week null, never "free"', async () => {
+  const s = setup({
+    google: {
+      fetch(href) {
+        if (!href.includes('/freeBusy')) return undefined
+        return jsonResponse({
+          calendars: {
+            primary: { busy: [] },
+            // A calendar we may not read: no `busy`, only the refusal.
+            'work@example.com': {
+              errors: [{ domain: 'global', reason: 'forbidden', message: 'no access' }],
+            },
+          },
+        })
+      },
+    },
+  })
+  try {
+    await connect(s)
+    assert.deepEqual(await s.service.freeBusy(TOKEN, null, null), { busy: null })
+    assert.equal(await s.service.busyWeek(SESSION), null)
+    // Not cached: a refusal is retried, not remembered as an empty week.
+    const before = freeBusyBodies(s.calls).length
+    assert.equal(await s.service.busyWeek(SESSION), null)
+    assert.equal(freeBusyBodies(s.calls).length, before + 1)
+  } finally {
+    s.close()
+  }
+})
+
+test('an empty `calendars` map is no data, while an empty `errors` list is fine', async () => {
+  const empty = setup({
+    google: {
+      fetch(href) {
+        if (!href.includes('/freeBusy')) return undefined
+        return jsonResponse({ calendars: {} })
+      },
+    },
+  })
+  try {
+    await connect(empty)
+    assert.deepEqual(await empty.service.freeBusy(TOKEN, null, null), { busy: null })
+  } finally {
+    empty.close()
+  }
+
+  const clean = setup({
+    google: {
+      fetch(href) {
+        if (!href.includes('/freeBusy')) return undefined
+        return jsonResponse({ calendars: { primary: { busy: [], errors: [] } } })
+      },
+    },
+  })
+  try {
+    await connect(clean)
+    assert.deepEqual(await clean.service.freeBusy(TOKEN, null, null), { busy: [] })
+  } finally {
+    clean.close()
+  }
+})
+
+test('the same hour written with +03:00 and with Z is one meeting id', async () => {
+  const s = setup()
+  try {
+    await connect(s)
+    await s.service.createEvent(
+      TOKEN,
+      eventInput({ from: '2026-12-01T12:00:00+03:00', to: '2026-12-01T13:00:00+03:00' }),
+    )
+    const first = lastInsert(s.calls).body
+    await s.service.createEvent(
+      TOKEN,
+      eventInput({ from: '2026-12-01T09:00:00Z', to: '2026-12-01T10:00:00Z' }),
+    )
+    const second = lastInsert(s.calls).body
+    assert.equal(second.iCalUID, first.iCalUID)
+    assert.equal(second.start.dateTime, '2026-12-01T12:00:00+03:00')
+  } finally {
+    s.close()
+  }
+})
+
+test('a window without an offset is Moscow wall time, an offset is honoured', async () => {
+  const s = setup()
+  try {
+    await connect(s)
+    // «в 12:00»: 12:00 MSK whatever the host zone is.
+    await s.service.createEvent(TOKEN, eventInput({ from: '2026-12-01T12:00', to: '2026-12-01T13:00' }))
+    const bare = lastInsert(s.calls).body
+    assert.deepEqual(bare.start, { dateTime: '2026-12-01T12:00:00+03:00', timeZone: 'Europe/Moscow' })
+    assert.deepEqual(bare.end, { dateTime: '2026-12-01T13:00:00+03:00', timeZone: 'Europe/Moscow' })
+
+    // An explicit UTC offset wins: 09:00Z is the same instant as 12:00 MSK.
+    await s.service.createEvent(TOKEN, eventInput({ from: '2026-12-01T09:00:00Z', to: '2026-12-01T10:00:00Z' }))
+    const explicit = lastInsert(s.calls).body
+    assert.equal(explicit.start.dateTime, '2026-12-01T12:00:00+03:00')
+  } finally {
+    s.close()
+  }
+})
+
+test('parseMsk: fixed epoch on every host, +0300, lowercase z, a bare date', () => {
+  // Epochs are written out on purpose: the value must not depend on the zone of
+  // the machine that runs the tests (a UTC server reads these too).
+  const NOON_MSK = 1796115600000 // 2026-12-01T12:00+03:00 = 09:00Z
+  const MIDNIGHT_MSK = 1796072400000 // 2026-12-01T00:00+03:00
+
+  // A bare date is midnight MSK, not midnight UTC.
+  assert.equal(parseMsk('2026-12-01'), MIDNIGHT_MSK)
+  assert.equal(parseMsk('2026-12-01T12:00'), NOON_MSK)
+  // `+0300`, `+03:00` and lowercase `z` are the same instant.
+  assert.equal(parseMsk('2026-12-01T12:00+0300'), NOON_MSK)
+  assert.equal(parseMsk('2026-12-01T12:00+03:00'), NOON_MSK)
+  assert.equal(parseMsk('2026-12-01T09:00z'), NOON_MSK)
+  // An explicit offset wins over the Moscow default.
+  assert.equal(parseMsk('2026-12-01T04:00-05:00'), NOON_MSK)
+  // Nothing that is not a time.
+  assert.equal(parseMsk(''), null)
+  assert.equal(parseMsk('   '), null)
+  assert.equal(parseMsk('завтра'), null)
+  assert.equal(parseMsk(null), null)
+  assert.equal(parseMsk(42), null)
+})
+
+test('a created meeting drops the week cache: the next answer is not "free"', async () => {
+  const busy = { primary: [] }
+  const s = setup({ google: { busy } })
+  try {
+    await connect(s)
+    const empty = await s.service.busyWeek(SESSION)
+    assert.deepEqual(empty.intervals, [])
+    const before = freeBusyBodies(s.calls).length
+
+    // The meeting now exists at Google; the cache still says the week is free.
+    busy.primary = [tomorrow(1)]
+    await s.service.createEvent(TOKEN, eventInput())
+
+    const week = await s.service.busyWeek(SESSION)
+    assert.equal(week.intervals.length, 1)
+    assert.equal(freeBusyBodies(s.calls).length, before + 1)
+  } finally {
+    s.close()
+  }
+})
+
+test('a 409 duplicate also drops the week cache', async () => {
+  const busy = { primary: [] }
+  const s = setup({
+    google: {
+      busy,
+      events: { status: 409, existing: { id: 'evt-old', htmlLink: 'https://calendar/evt-old' } },
+    },
+  })
+  try {
+    await connect(s)
+    await s.service.busyWeek(SESSION)
+    const before = freeBusyBodies(s.calls).length
+    const created = await s.service.createEvent(TOKEN, eventInput())
+    assert.equal(created.id, 'evt-old')
+    // The event exists somewhere we had not seen: the cached week is stale.
+    assert.equal(freeBusyBodies(s.calls).length, before)
+    await s.service.busyWeek(SESSION)
+    assert.equal(freeBusyBodies(s.calls).length, before + 1)
+  } finally {
+    s.close()
+  }
+})
+
+test('parallel callers share one refresh-token exchange', async () => {
+  const s = setup()
+  try {
+    await connect(s)
+    // A restarted process: no access token in memory, the grant in the database.
+    const restarted = s.fresh()
+    const from = Date.parse('2026-12-07T00:00:00+03:00')
+    const [first, second] = await Promise.all([
+      restarted.busyRange(SESSION, from, from + 24 * 3600_000),
+      restarted.busyRange(SESSION, from + 24 * 3600_000, from + 48 * 3600_000),
+    ])
+    assert.ok(first)
+    assert.ok(second)
+    const refreshes = s.calls.filter(
+      (call) =>
+        call.url.includes('oauth2.googleapis.com/token') &&
+        String(call.body).includes('grant_type=refresh_token'),
+    )
+    assert.equal(refreshes.length, 1)
+  } finally {
+    s.close()
+  }
+})
+
+test('an old grant stays connected until Google refuses it', async () => {
+  // `expiresAt` is informative (a Testing app's token dies after a week), not a
+  // switch: a published app renews it, and flipping to "reconnect" while the
+  // calendar still answers would send the person to a screen they do not need.
+  const s = setup()
+  try {
+    await connect(s)
+    const row = s.db.getGoogleAuth(SESSION)
+    s.db.putGoogleAuth({ ...row, connected_at: Date.now() - 8 * 24 * 3600_000 })
+    const status = s.service.status(TOKEN)
+    assert.equal(status.connected, true)
+    assert.ok(status.expiresAt)
+    assert.equal(status.needsAuth, undefined)
   } finally {
     s.close()
   }

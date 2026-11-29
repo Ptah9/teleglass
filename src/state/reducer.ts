@@ -7,6 +7,7 @@ import type {
   MockChat,
   MockMessage,
   Screen,
+  SentReceipt,
 } from './types'
 import { lineCount } from './wrap'
 import * as LINES from './limits'
@@ -698,29 +699,28 @@ export type ReplyAction =
 export const EVENT_MAX_MS = 4 * 60 * 60_000
 
 /**
- * The window a meeting may be created for: it came from the first LLM answer,
- * it is still in the future and it is at most four hours long. Anything else
- * keeps the screen exactly as it was — no row, no guessing.
+ * The one rule for a meeting window, wherever it came from: the answer to the
+ * sent words. A broken or stale window is not shown at all, and the same check
+ * runs again at every step where the window is about to be used
+ * (SENT → ВСТРЕЧА? → СОЗДАЁТСЯ): time moves while the screen sits on the glasses.
  */
-export function eventWindowOf(
-  message: MockMessage,
-  now = Date.now(),
-): { from: string; to: string } | null {
-  const window = message.calendar
-  if (!window) return null
-  return windowOk(window.from, window.to, now) ? window : null
-}
-
-/**
- * The one rule for a meeting window, wherever it came from: the first wave or
- * the voice reply. A broken or stale window is not shown at all.
- */
-function windowOk(fromIso: string, toIso: string, now: number): boolean {
+export function windowOk(fromIso: string, toIso: string, now: number): boolean {
   const from = Date.parse(fromIso)
   const to = Date.parse(toIso)
   if (!Number.isFinite(from) || !Number.isFinite(to)) return false
   if (from <= now || to <= from) return false
   return to - from <= EVENT_MAX_MS
+}
+
+/**
+ * Who a meeting belongs to. Answering a message marks it read, so the chat may
+ * already be gone from the refreshed feed by the time the confirmation or the
+ * event title is built; the name then travels on the screen itself, and the
+ * feed is only the fallback.
+ */
+export function personOf(s: AppState, chatId: string, carried?: string): string {
+  // `||`, not `??`: an empty name is no name, and the feed may still know it.
+  return carried || chatById(s, chatId)?.person || ''
 }
 
 export function replyItemCount(message: MockMessage): number {
@@ -786,6 +786,38 @@ function onReplies(s: AppState, g: Gesture): AppState {
   }
 }
 
+/**
+ * The receipt SENT shows, kept by the meeting screens: a window that turns out
+ * stale at the tap must step back to the same receipt, and its chat may already
+ * be out of the feed.
+ */
+function receiptOf(scr: Extract<Screen, { kind: 'sent' }>): SentReceipt {
+  return {
+    reply: scr.reply,
+    at: scr.at,
+    ...(scr.person === undefined ? {} : { person: scr.person }),
+    ...(scr.voice === undefined ? {} : { voice: scr.voice }),
+  }
+}
+
+/**
+ * ВСТРЕЧА? / НЕ СОЗДАНА → SENT (ux-flow.md:47,50). `withWindow` is false when
+ * the window has gone stale by the tap: the receipt comes back without an
+ * offer instead of inviting a meeting in the past.
+ */
+function backToSent(
+  scr: Extract<Screen, { kind: 'eventConfirm' | 'eventResult' }>,
+  withWindow: boolean,
+): Screen {
+  return {
+    kind: 'sent',
+    chatId: scr.chatId,
+    messageId: scr.messageId,
+    ...scr.receipt,
+    ...(withWindow ? { window: { from: scr.from, to: scr.to } } : {}),
+  }
+}
+
 /** The receipt: a tap opens the meeting offer when it has one, otherwise leaves. */
 function onSent(s: AppState, g: Gesture): AppState {
   const scr = s.screen
@@ -794,6 +826,11 @@ function onSent(s: AppState, g: Gesture): AppState {
   if (g !== 'click') return s
   // No window (or no anchor to name the attempt): the receipt behaves as before.
   if (!scr.window || !scr.messageId) return chatsScreen(s)
+  // The window was checked when it arrived; the person may have left the receipt
+  // on screen past its start, and a meeting in the past is worse than no offer.
+  if (!windowOk(scr.window.from, scr.window.to, Date.now())) {
+    return { ...s, screen: { ...scr, window: undefined } }
+  }
   return {
     ...s,
     screen: {
@@ -802,6 +839,7 @@ function onSent(s: AppState, g: Gesture): AppState {
       messageId: scr.messageId,
       from: scr.window.from,
       to: scr.window.to,
+      receipt: receiptOf(scr),
     },
   }
 }
@@ -811,18 +849,20 @@ function onEventConfirm(s: AppState, g: Gesture): AppState {
   const scr = s.screen
   if (scr.kind !== 'eventConfirm') return s
   if (g === 'click') {
-    return {
-      ...s,
-      screen: {
-        kind: 'eventSending',
-        chatId: scr.chatId,
-        messageId: scr.messageId,
-        from: scr.from,
-        to: scr.to,
-      },
+    // The same check as on entry: the window may have expired while the
+    // confirmation was on screen. Then nothing is created and the receipt comes
+    // back without the offer.
+    if (!windowOk(scr.from, scr.to, Date.now())) {
+      return { ...s, screen: backToSent(scr, false) }
     }
+    return { ...s, screen: { ...scr, kind: 'eventSending' } }
   }
-  if (g === 'doubleClick') return chatsScreen(s)
+  // "No": back to the receipt, nothing created. The offer is kept only while
+  // it is still true: a stale window would draw a footer that promises a tap
+  // and then silently drops it.
+  if (g === 'doubleClick') {
+    return { ...s, screen: backToSent(scr, windowOk(scr.from, scr.to, Date.now())) }
+  }
   return s
 }
 
@@ -832,18 +872,16 @@ function onEventResultScreen(s: AppState, g: Gesture): AppState {
   if (scr.kind !== 'eventResult') return s
   if (scr.ok) return g === 'click' || g === 'doubleClick' ? chatsScreen(s) : s
   if (g === 'click') {
-    return {
-      ...s,
-      screen: {
-        kind: 'eventSending',
-        chatId: scr.chatId,
-        messageId: scr.messageId,
-        from: scr.from,
-        to: scr.to,
-      },
+    // The retry is a new tap on "create": the window is checked again, and a
+    // stale one is not worth a second failing request.
+    if (!windowOk(scr.from, scr.to, Date.now())) {
+      return { ...s, screen: backToSent(scr, false) }
     }
+    return { ...s, screen: { ...scr, kind: 'eventSending' } }
   }
-  if (g === 'doubleClick') return chatsScreen(s)
+  if (g === 'doubleClick') {
+    return { ...s, screen: backToSent(scr, windowOk(scr.from, scr.to, Date.now())) }
+  }
   return s
 }
 
@@ -860,18 +898,41 @@ function onEventResultEvent(
 }
 
 /**
- * The voice reply named a time: the receipt gains the offer in place. The
- * receipt is named by its message, so an answer for an older send cannot land
- * on the one on screen.
+ * The window of the sent words arrived. It replaces the offer on the receipt,
+ * and on ВСТРЕЧА? too when the person is already standing there — a late answer
+ * is not lost just because the receipt left the screen. A `null` (or stale)
+ * answer takes the offer away instead of leaving an older time behind.
  */
 function onEventWindow(s: AppState, e: Extract<AppEvent, { type: 'eventWindow' }>): AppState {
   const scr = s.screen
-  if (scr.kind !== 'sent' || scr.chatId !== e.chatId) return s
-  if (scr.messageId !== e.messageId) return s
-  if (e.window === null) return s
-  // The same rule as the first wave: a broken or stale window is no offer.
-  if (!windowOk(e.window.from, e.window.to, Date.now())) return s
-  return { ...s, screen: { ...scr, window: e.window } }
+  if (
+    scr.kind !== 'sent' &&
+    scr.kind !== 'eventConfirm' &&
+    scr.kind !== 'eventSending' &&
+    scr.kind !== 'eventResult'
+  ) {
+    return s
+  }
+  // Every one of these screens names the attempt by the message id, so a late
+  // answer for an older send cannot land on the one on screen.
+  if (scr.chatId !== e.chatId || scr.messageId !== e.messageId) return s
+  // The same rule as everywhere else: a broken or stale window is no offer.
+  const window = e.window && windowOk(e.window.from, e.window.to, Date.now()) ? e.window : null
+
+  if (scr.kind === 'sent') {
+    if (!window) return scr.window === undefined ? s : { ...s, screen: { ...scr, window: undefined } }
+    if (scr.window?.from === window.from && scr.window?.to === window.to) return s
+    return { ...s, screen: { ...scr, window } }
+  }
+  if (scr.kind === 'eventConfirm') {
+    if (!window) return { ...s, screen: backToSent(scr, false) }
+    if (scr.from === window.from && scr.to === window.to) return s
+    return { ...s, screen: { ...scr, from: window.from, to: window.to } }
+  }
+  // СОЗДАЁТСЯ and the result: the window already left for the backend, so the
+  // screen keeps the one that is being (or was) created. Renaming it here would
+  // describe an event nobody asked for.
+  return s
 }
 
 /**
@@ -898,12 +959,17 @@ function onLlmReplies(
         const summary = e.ok && e.summary.trim().length > 0 ? e.summary : undefined
         return {
           ...message,
-          replies: e.ok ? e.replies : [],
-          repliesReady: true,
+          // A failure that may pass (429, network) keeps whatever is there and
+          // leaves the question open: `repliesReady` stays false, so REPLIES
+          // asks again the next time the message is opened. Only a definite
+          // answer closes it for good.
+          replies: e.ok ? e.replies : e.retry ? message.replies : [],
+          repliesReady: !e.retry,
           repliesPending: false,
           // The window is what the meeting is built from; a failed wave clears
-          // whatever an older answer left, so no stale row survives.
-          calendar: e.ok ? (e.calendar ?? undefined) : undefined,
+          // whatever an older answer left (unless the request may be repeated,
+          // then the last known calendar context stays).
+          calendar: e.ok ? (e.calendar ?? undefined) : e.retry ? message.calendar : undefined,
           ...(summary === undefined ? {} : { summary }),
         }
       }),
@@ -924,11 +990,12 @@ function onLlmReplies(
 }
 
 /**
- * The calendar-aware wave adds its option on top of the ones written without
- * the calendar. Nothing is removed: a yes or a no is the person's intent, not
- * a claim about a free hour, and an option that disappears under the finger
- * costs more than an imperfect first guess. The precise option goes first
- * because it is the one that uses the busy data.
+ * The calendar-aware wave adds its option after the ones written without the
+ * calendar. Nothing is removed and nothing moves up: a yes or a no is the
+ * person's intent, and the native list keeps the highlight on a row index the
+ * SDK does not let us set — an option inserted on top would move a different
+ * row under the finger. The precise option is the last of the options because
+ * it arrived last; «Просто прочитать» is always below everything.
  */
 function onLlmCalendarReplies(
   s: AppState,
@@ -938,6 +1005,17 @@ function onLlmCalendarReplies(
   const incoming = e.replies.filter((reply) => reply.trim().length > 0)
   if (incoming.length === 0) return s
   let touched = false
+  // The rows above the insertion keep their indexes, so a highlight on a reply
+  // or on «Сказать …» stays put. «Просто прочитать» sits after every option,
+  // so it moves down and the highlight has to move with it — otherwise a tap
+  // meant for "just read" lands on the option that arrived late.
+  let shift = 0
+  if (s.screen.kind === 'replies' && s.screen.chatId === e.chatId) {
+    const chat = s.chats.find((row) => row.id === e.chatId)
+    const message = chat?.messages.find((row) => row.id === key)
+    const oldReplies = message?.replies.length ?? 0
+    if (s.screen.sel >= 2 + oldReplies) shift = incoming.length
+  }
   const chats = s.chats.map((chat) => {
     if (chat.id !== e.chatId) return chat
     return {
@@ -950,11 +1028,16 @@ function onLlmCalendarReplies(
         )
         if (added.length === 0) return message
         touched = true
-        return { ...message, replies: [...added, ...message.replies] }
+        return { ...message, replies: [...message.replies, ...added] }
       }),
     }
   })
-  return touched ? { ...s, chats } : s
+  if (!touched) return s
+  const screen =
+    shift > 0 && s.screen.kind === 'replies'
+      ? { ...s.screen, sel: s.screen.sel + shift }
+      : s.screen
+  return { ...s, chats, screen }
 }
 
 function normalizeReply(text: string): string {
@@ -1552,12 +1635,10 @@ function finishSending(s: AppState, now: number, ok: boolean, at?: string): AppS
 
   if (scr.mode === 'reply' || scr.mode === 'voice') {
     const when = at ? new Date(at) : new Date(now)
-    // The first wave's window (the message asked about a time) travels with the
-    // receipt: the meeting is offered here, after sending, not among the options.
-    const answered = chat?.messages.find((message) => anchorId(message) === scr.messageId)
-    const window = answered ? eventWindowOf(answered, now) : null
     // The person travels with the receipt: after the reply the feed is
-    // refreshed and this chat may already be gone from it.
+    // refreshed and this chat may already be gone from it. No window here: the
+    // meeting time belongs to the words that were sent, and only `POST
+    // /llm/window` can name it (v0.8.4). Until it answers, SENT has no offer.
     return {
       ...s,
       read,
@@ -1569,7 +1650,6 @@ function finishSending(s: AppState, now: number, ok: boolean, at?: string): AppS
         at: timeStr(Number.isNaN(when.getTime()) ? new Date(now) : when),
         person,
         ...(scr.mode === 'voice' ? { voice: true } : {}),
-        ...(window ? { window } : {}),
       },
     }
   }

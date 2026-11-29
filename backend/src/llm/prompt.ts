@@ -214,6 +214,10 @@ export function freeFrom(busy: BusyView, afterMs: number, untilMs: number): numb
  * does not have. The first options stay on screen — only the new one is added,
  * on top — so a yes or a no never vanishes under the finger. `[]` means the
  * busy data adds nothing: «свободно» around the window is no news.
+ *
+ * `busyKnown` is `false` when the window lies outside the cached week and its
+ * own day query failed (§7): the week says nothing about that window then, and
+ * «Занято: нет; всё время свободно» would be a claim with no data behind it.
  */
 export function calendarUserMessage(
   busy: BusyView,
@@ -221,11 +225,18 @@ export function calendarUserMessage(
   fromMs: number,
   toMs: number,
   freeFromMs: number | null,
+  busyKnown = true,
 ): string {
-  const tail = ` ${freeLine(fromMs, freeFromMs)}`
+  const tail = busyKnown ? ` ${freeLine(fromMs, freeFromMs)}` : ''
   const budget = Math.max(1, CALENDAR_DATA_CHARS - tail.length)
-  const line = events.length > 0 ? eventsLine(busy, events, budget) : busyLine(busy, fromMs, toMs)
-  return `${line}${tail} Дай один новый вариант с учётом занятости, которого нет в первом наборе. Если занятость ничего не меняет — верни {"replies": []}.`
+  const line =
+    events.length > 0
+      ? eventsLine(busy, events, budget, busyKnown)
+      : busyLine(busy, fromMs, toMs, busyKnown)
+  const request = busyKnown
+    ? 'Дай один новый вариант с учётом занятости, которого нет в первом наборе. Если занятость ничего не меняет — верни {"replies": []}.'
+    : 'Дай вариант без утверждений о времени, а если такого нет — верни {"replies": []}.'
+  return `${line}${tail} ${request}`
 }
 
 /** «Свободно с 14:10.» — with the date when the week's next gap is another day. */
@@ -237,7 +248,10 @@ function freeLine(fromMs: number, freeFromMs: number | null): string {
     : `Свободно с ${dateOf(freeFromMs)} ${time}.`
 }
 
-function busyLine(busy: BusyView, fromMs: number, toMs: number): string {
+function busyLine(busy: BusyView, fromMs: number, toMs: number, busyKnown = true): string {
+  // No data about the window at all: saying "not busy" there would be a guess
+  // dressed as a fact (§7).
+  if (!busyKnown) return 'Данных о занятости в это время нет.'
   if (busy.almostFull) return 'Занято: почти всё время.'
   const inside = busy.intervals.filter((interval) => interval.to > fromMs && interval.from < toMs)
   return inside.length === 0
@@ -250,8 +264,16 @@ function busyLine(busy: BusyView, fromMs: number, toMs: number): string {
  * are dropped from the end once the block would pass its budget: a truncated
  * list is honest, a cut word in a title is not.
  */
-function eventsLine(busy: BusyView, events: readonly EventView[], max: number): string {
-  const rest = busy.almostFull ? '' : ' Остальное свободно.'
+function eventsLine(
+  busy: BusyView,
+  events: readonly EventView[],
+  max: number,
+  busyKnown = true,
+): string {
+  let rest = ' Остальное свободно.'
+  if (busy.almostFull) rest = ''
+  // No day data: the time around the window is unknown, not free.
+  else if (!busyKnown) rest = ' Данных о занятости вокруг этого времени нет.'
   const shown: string[] = []
   for (const event of events) {
     const part = formatEvent(event)
@@ -263,7 +285,8 @@ function eventsLine(busy: BusyView, events: readonly EventView[], max: number): 
     shown.push(part)
   }
   // "Остальное свободно" is only true when freeBusy did not call the week
-  // almost full: in that case the rest of the window is unknown, not free.
+  // almost full and the window is covered by that week's data: otherwise the
+  // rest of the window is unknown, not free.
   return `В это время: ${shown.join('; ')}.${rest}`
 }
 

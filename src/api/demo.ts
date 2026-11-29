@@ -8,6 +8,7 @@ import {
   type AuthState,
   type ChatSummary,
   type Health,
+  type LinkStatus,
   type LlmModels,
   type MessageSummary,
 } from './types'
@@ -183,20 +184,26 @@ export function createDemoApi(options: DemoApiOptions = {}): Api {
       }
     },
 
-    async linkState() {
+    async linkState(): Promise<LinkStatus> {
       const s = read()
-      if (s.step === 'connected') return 'connected'
-      if (s.step !== 'link') return 'expired'
+      if (s.step === 'connected') return { status: 'connected' }
+      if (s.step !== 'link') return { status: 'expired' }
       // `?demo=link-connected` simulates the confirmation in Telegram two
       // seconds after the link was issued; without the flag the link only
       // expires — no fake success.
       const issuedAt = (s.expiresAt ?? 0) - LINK_MS
       if (hasDemoFlag('link-connected') && Date.now() - issuedAt >= 2_000) {
         write({ step: 'connected' })
-        return 'connected'
+        return { status: 'connected' }
       }
-      if ((s.expiresAt ?? 0) <= Date.now()) return 'expired'
-      return 'pending'
+      if ((s.expiresAt ?? 0) <= Date.now()) return { status: 'expired' }
+      // The demo keeps one link for its 30 s (the confirmation flag is tied to
+      // the issue time), but answers in the same shape as the backend.
+      return {
+        status: 'pending',
+        url: `tg://login?token=${s.linkToken ?? ''}`,
+        expiresAt: new Date(s.expiresAt ?? Date.now()).toISOString(),
+      }
     },
 
     async logout(): Promise<void> {

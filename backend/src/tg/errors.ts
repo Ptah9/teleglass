@@ -1,7 +1,8 @@
 /**
  * Telegram failures become the contract codes and nothing else. The WebView
  * never sees an RPC error body: only `wrongCode`, `expiredCode`, `tooMany`,
- * `wrongPassword`, `network`, `linkExpired`, `llm`, `send`, `unknown`.
+ * `wrongPassword`, `badPhone`, `authRestart`, `badApiId`, `network`,
+ * `linkExpired`, `llm`, `send`, `unknown`.
  */
 
 import { ContractError, type AuthErrorCode } from '../contract.js'
@@ -84,6 +85,19 @@ export function toContractError(
     case 'PASSWORD_HASH_INVALID':
     case 'PASSWORD_EMPTY':
       return new ContractError('wrongPassword')
+    // The number, not the code, is what Telegram refused. Falling through to
+    // `unknown` made the phone say "check your network" for a wrong number (T4).
+    case 'PHONE_NUMBER_INVALID':
+    case 'PHONE_NUMBER_UNOCCUPIED':
+    case 'PHONE_NUMBER_BANNED':
+      return new ContractError('badPhone')
+    // The server forgot this login attempt; only a fresh `sendCode` can continue.
+    case 'AUTH_RESTART':
+      return new ContractError('authRestart')
+    // Our own credentials, not the user's: the phone must not ask for a retry
+    // with the same bearer flow as a network blip.
+    case 'API_ID_INVALID':
+      return new ContractError('badApiId', 500)
     case 'SESSION_PASSWORD_NEEDED':
       // Handled by the caller; reaching here means the flow lost the step.
       return new ContractError('expiredCode')
@@ -114,6 +128,9 @@ export const CONTRACT_CODES: readonly AuthErrorCode[] = [
   'expiredCode',
   'tooMany',
   'wrongPassword',
+  'badPhone',
+  'authRestart',
+  'badApiId',
   'network',
   'linkExpired',
   'llm',

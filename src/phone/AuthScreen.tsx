@@ -23,6 +23,9 @@ const ERROR_KEY: Record<AuthErrorCode, Parameters<TFunc>[0]> = {
   expiredCode: 'phone.auth.error.expiredCode',
   tooMany: 'phone.auth.error.tooMany',
   wrongPassword: 'phone.auth.error.wrongPassword',
+  badPhone: 'phone.auth.error.badPhone',
+  authRestart: 'phone.auth.error.authRestart',
+  badApiId: 'phone.auth.error.badApiId',
   network: 'phone.auth.error.network',
   linkExpired: 'phone.auth.link.expired',
   // `llm` never comes from an auth route; if it somehow does, it is not a
@@ -119,16 +122,30 @@ export function AuthScreen({
     return () => window.clearInterval(timer)
   }, [view])
 
-  // The link is short-lived: poll the step and swap to "expired" honestly.
+  // The link is short-lived: poll the step, take the fresh link the backend
+  // reissues on every poll (it keeps the countdown honest instead of running the
+  // first link down to 0:00), and swap to "expired" honestly.
   useEffect(() => {
-    if (view !== 'link' || !link) return
+    if (view !== 'link') return
     let stop = false
     const tick = async () => {
       try {
         const status = await api.linkState()
         if (stop) return
-        if (status === 'connected') setView('success')
-        else if (status === 'expired') setView('expired')
+        if (status.status === 'connected') {
+          setView('success')
+          return
+        }
+        if (status.status === 'expired') {
+          setView('expired')
+          return
+        }
+        if (!status.url || !status.expiresAt) return
+        const until = Date.parse(status.expiresAt)
+        if (!Number.isFinite(until)) return
+        // Deliberately not in the deps: a new link must not restart the poll.
+        setLink({ url: status.url, expiresAt: until })
+        setNow(Date.now())
       } catch {
         /* one failed poll is not an expired link */
       }
@@ -139,7 +156,7 @@ export function AuthScreen({
       stop = true
       window.clearInterval(timer)
     }
-  }, [view, link])
+  }, [view])
 
   // Coming back from Telegram means the warning "Telegram didn't open" is stale:
   // the user saw it, went there, and returned. The link poll decides the rest.
@@ -280,6 +297,9 @@ export function AuthScreen({
 
   const errorText = error ? t(ERROR_KEY[error]) : null
   const left = secondsLeft(resendAt, now)
+  // The link on screen can still die before the next poll answers: offer a new
+  // one instead of a counter stuck at 0:00 (T4).
+  const linkLeft = link ? secondsLeft(link.expiresAt, now) : 0
 
   if (view === 'boot') {
     return <div className="auth" aria-busy="true" />
@@ -304,9 +324,20 @@ export function AuthScreen({
           <p className="h-medium">{t('phone.auth.link.waiting')}</p>
           <div className="auth__form">
             <Button onClick={tryOpenTelegram}>{t('phone.auth.link.open')}</Button>
-            <p className="detail dim">
-              {t('phone.auth.link.expires', { time: countdown(link.expiresAt, now) })}
-            </p>
+            {linkLeft > 0 ? (
+              <p className="detail dim">
+                {t('phone.auth.link.expires', { time: countdown(link.expiresAt, now) })}
+              </p>
+            ) : (
+              <button
+                type="button"
+                className="linkbtn"
+                disabled={busy}
+                onClick={() => void openLink()}
+              >
+                {t('phone.auth.link.new')}
+              </button>
+            )}
             {cannotOpen ? <p className="error-text">{t('phone.auth.link.cannotOpen')}</p> : null}
           </div>
         </div>

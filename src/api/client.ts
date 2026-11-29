@@ -9,6 +9,7 @@ import {
   type CreatedEvent,
   type GoogleStatus,
   type Health,
+  type LinkStatus,
   type LlmModels,
   type LlmReply,
   type MessageSummary,
@@ -26,7 +27,7 @@ import {
  *   POST   /auth/code    {phone, code}
  *   POST   /auth/password{password}
  *   POST   /auth/link              → { step:'link', url, expiresAt }
- *   GET    /auth/link              → { status: 'pending'|'connected'|'expired' }
+ *   GET    /auth/link              → { status, url?, expiresAt? } (the link comes while `pending`)
  *   POST   /auth/logout
  *   DELETE /data
  *   GET    /chats                  → ChatSummary[]
@@ -111,6 +112,9 @@ const ERROR_CODES: readonly AuthErrorCode[] = [
   'expiredCode',
   'tooMany',
   'wrongPassword',
+  'badPhone',
+  'authRestart',
+  'badApiId',
   'network',
   'linkExpired',
   'llm',
@@ -297,15 +301,20 @@ export function createRealApi(base: string): Api {
       return state
     },
 
-    async linkState() {
+    async linkState(): Promise<LinkStatus> {
       const body = await request<Record<string, unknown>>(base, '/auth/link')
       // Confirming the link happens outside our WebView, so the backend hands
       // the bearer token back on the poll that sees the confirmation. It is a
       // token for our backend only, never a Telegram session.
       setToken(body.token)
-      if (body.status === 'connected') return 'connected'
-      if (body.status === 'expired') return 'expired'
-      return 'pending'
+      if (body.status === 'connected') return { status: 'connected' }
+      if (body.status === 'expired') return { status: 'expired' }
+      // While pending the backend also sends the link it just issued: the first
+      // one from `startLink` is dead after ~30 s, so the screen has to take this.
+      if (typeof body.url === 'string' && typeof body.expiresAt === 'string') {
+        return { status: 'pending', url: body.url, expiresAt: body.expiresAt }
+      }
+      return { status: 'pending' }
     },
 
     async logout() {
