@@ -29,7 +29,7 @@ import {
 import { decrypt, encrypt } from '../crypto.js'
 import { Db, type SessionRow } from '../db.js'
 import { isInvisible, maskPhone, stripControl, type Logger } from '../log.js'
-import type { AuthService, VoiceAudio, VoiceFile } from '../service.js'
+import type { AuthService, MediaImage, VoiceAudio, VoiceFile } from '../service.js'
 import { raceTimeout } from '../timeout.js'
 import { hashToken, newBearerToken } from '../tokens.js'
 import { ClientRegistry, type TgClient } from './clients.js'
@@ -66,6 +66,12 @@ const SEND_BUDGET_MS = 7_500
 const VOICE_BUDGET_MS = 12_000
 /** Recognizing an incoming note also waits for this download; it is small. */
 const VOICE_DOWNLOAD_MS = 8_000
+/**
+ * One picture of a message for the model's context (v0.9). A thumbnail is tens
+ * of kilobytes and the LLM request waits behind it, so the whole download —
+ * connect, history lookup and bytes — is capped here, not per call.
+ */
+const MEDIA_DOWNLOAD_MS = 6_000
 
 /**
  * A voice note is a document whose author sets the size, and the page asks for
@@ -77,6 +83,23 @@ const VOICE_DOWNLOAD_MS = 8_000
 const MAX_VOICE_BYTES = 8 * 1024 * 1024
 /** Same 120 s ceiling as `/voice` and the glasses recorder (task v0.7 §3). */
 const MAX_VOICE_SECONDS = 120
+
+/**
+ * A picture we hand to the model (v0.9). The photo is a downscaled thumb, so
+ * 4 MB is already absurd there; a sticker is a document the author made, and
+ * 2 MB is Telegram's own ceiling for one. Both are checked before the bytes
+ * are kept, and the log names a size, never a person.
+ */
+const MAX_PHOTO_BYTES = 4 * 1024 * 1024
+const MAX_STICKER_BYTES = 2 * 1024 * 1024
+/** The longest side of the photo thumb we ask Telegram for, in pixels. */
+const PHOTO_SIDE = 1280
+const PHOTO_SIDE_MAX = 2560
+/**
+ * The mime types a *static* sticker can have. A TGS (Lottie) and a WEBM video
+ * sticker are animations, not pictures: the model gets the word `Sticker`.
+ */
+const STICKER_MIME = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
 
 /** TL `long` arrives as BigInteger; a size beyond 2^53 is a hostile file anyway. */
 function sizeOf(value: unknown): number {
@@ -895,12 +918,8 @@ export class TelegramAuthService implements AuthService {
         client.downloadMedia(message, {}),
         this.left(started, VOICE_DOWNLOAD_MS),
       )
-      const audio = Buffer.isBuffer(downloaded)
-        ? downloaded
-        : typeof downloaded === 'string'
-          ? await readFile(downloaded)
-          : null
-      if (!audio || audio.length === 0) throw new Error('the download returned no bytes')
+      const audio = await this.bytesOf(downloaded)
+      if (audio === null) throw new Error('the download returned no bytes')
 
       this.persistSession(client, session)
       return { audio, mime: document.mimeType || 'audio/ogg', durationSec: duration }
@@ -913,6 +932,122 @@ export class TelegramAuthService implements AuthService {
       this.log.warn('voice.failed', { chatId, reason: 'download', rpc: rpcField(err) })
       throw new ContractError('stt', 502)
     }
+  }
+
+  /**
+   * One picture of the message for the model's context (v0.9): a photo thumb or
+   * a static sticker, in memory only. Anything else is `400` — a text message,
+   * a voice note, an animated sticker. A spoiler is refused **before** the
+   * download: the phone is the first line of that rule, this is the second.
+   */
+  async mediaOf(
+    token: string | null,
+    chatId: string,
+    messageId: string,
+  ): Promise<MediaImage> {
+    const started = Date.now()
+    const session = this.requireSession(token)
+    if (!NUMERIC_ID.test(messageId)) throw new ContractError('unknown', 404)
+
+    try {
+      const client = await this.sessionClient(session, this.left(started, MEDIA_DOWNLOAD_MS))
+      const entry = await this.peerFor(client, session, chatId, this.left(started, MEDIA_DOWNLOAD_MS))
+      const message = await this.messageInChat(
+        client,
+        entry,
+        Number(messageId),
+        this.left(started, MEDIA_DOWNLOAD_MS),
+      )
+
+      const media = message.media
+      // Two kinds of picture the model must never see: a spoiler, which the
+      // sender hid on purpose, and a view-once photo (`ttl_seconds`), which the
+      // sender expects to be read once by a person. Both are refused before any
+      // byte is asked for.
+      if (
+        (media instanceof Api.MessageMediaPhoto || media instanceof Api.MessageMediaDocument) &&
+        (media.spoiler === true || (media.ttlSeconds ?? 0) > 0)
+      ) {
+        throw new ContractError('unknown', 400)
+      }
+
+      let bytes: Buffer
+      let mime: string
+      if (media instanceof Api.MessageMediaPhoto) {
+        const photo = media.photo
+        if (!(photo instanceof Api.Photo)) throw new ContractError('unknown', 400)
+        const size = photoThumbOf(photo.sizes)
+        const downloaded = await this.wait(
+          client.downloadMedia(message, size === null ? {} : { thumb: size }),
+          this.left(started, MEDIA_DOWNLOAD_MS),
+        )
+        const jpeg = await this.bytesOf(downloaded)
+        if (jpeg === null) throw new Error('the download returned no bytes')
+        // The only real check: a chosen thumb is a few hundred KB at most, and
+        // its `size` field is an int that never reaches 4 MB.
+        if (jpeg.length > MAX_PHOTO_BYTES) this.refuseMedia(chatId, jpeg.length)
+        bytes = jpeg
+        // Telegram stores every photo as JPEG, whatever the file name says; the
+        // provider sniffs the bytes anyway (DeepSeek docs, "Vision").
+        mime = 'image/jpeg'
+      } else if (media instanceof Api.MessageMediaDocument) {
+        const document = media.document
+        if (!(document instanceof Api.Document) || !isStaticSticker(media)) {
+          throw new ContractError('unknown', 400)
+        }
+        if (sizeOf(document.size) > MAX_STICKER_BYTES) {
+          this.refuseMedia(chatId, sizeOf(document.size))
+        }
+        const downloaded = await this.wait(
+          client.downloadMedia(message, {}),
+          this.left(started, MEDIA_DOWNLOAD_MS),
+        )
+        const picture = await this.bytesOf(downloaded)
+        if (picture === null) throw new Error('the download returned no bytes')
+        if (picture.length > MAX_STICKER_BYTES) this.refuseMedia(chatId, picture.length)
+        bytes = picture
+        mime = document.mimeType
+      } else {
+        throw new ContractError('unknown', 400)
+      }
+
+      this.persistSession(client, session)
+      return { bytes, mime }
+    } catch (err) {
+      if (isSessionDead(err)) {
+        this.dropDeadSession(session)
+        throw new ContractError('unknown', 401)
+      }
+      // Our own refusals (400 spoiler/ttl/not-a-picture) are not failures and
+      // stay out of the log; a budget timeout is a `ContractError('network')`
+      // too, and *that* one has to be recorded or "why did the photo not
+      // arrive" cannot be answered from the log.
+      if (err instanceof ContractError) {
+        if (err.status < 500) throw err
+        this.log.warn('media.failed', { chatId, reason: err.code, rpc: rpcField(err) })
+        throw err
+      }
+      // No names, no bytes: the reason and the RPC tag are enough to find out
+      // why a picture did not arrive.
+      this.log.warn('media.failed', { chatId, reason: 'download', rpc: rpcField(err) })
+      throw new ContractError('unknown', 502)
+    }
+  }
+
+  /** A picture too large to keep: logged with its size, never downloaded. */
+  private refuseMedia(chatId: string, bytes: number): never {
+    this.log.warn('media.refused', { chatId, bytes })
+    throw new ContractError('unknown', 400)
+  }
+
+  /** `downloadMedia` answers a Buffer, or a path when a file was written. */
+  private async bytesOf(downloaded: Buffer | string | undefined): Promise<Buffer | null> {
+    const bytes = Buffer.isBuffer(downloaded)
+      ? downloaded
+      : typeof downloaded === 'string'
+        ? await readFile(downloaded)
+        : null
+    return bytes !== null && bytes.length > 0 ? bytes : null
   }
 
   /**
@@ -1707,6 +1842,34 @@ export function voiceFailureOf(err: unknown, chatId: string, log: Logger): Contr
 }
 
 /**
+ * The thumb Telegram should send for a photo: the largest size whose long side
+ * is at most 1280 px, then 2560, then whatever is biggest. A 60–120 KB thumb is
+ * what the model needs; the 3–5 MB original would eat the whole request budget
+ * for a 512×512 resize on the provider's side anyway.
+ *
+ * `PhotoSizeProgressive` counts too: it has `w`/`h` and a ladder of byte sizes
+ * (`sizes: int[]`, the last one is the final file), and a photo uploaded as
+ * progressive would otherwise fall through to `downloadMedia` without a thumb —
+ * which downloads the original.
+ */
+function photoThumbOf(
+  sizes: readonly Api.TypePhotoSize[],
+): Api.PhotoSize | Api.PhotoSizeProgressive | null {
+  const plain: Array<Api.PhotoSize | Api.PhotoSizeProgressive> = []
+  for (const size of sizes) {
+    if (size instanceof Api.PhotoSize || size instanceof Api.PhotoSizeProgressive) plain.push(size)
+  }
+  if (plain.length === 0) return null
+  const side = (size: Api.PhotoSize | Api.PhotoSizeProgressive): number => Math.max(size.w, size.h)
+  const bySide = [...plain].sort((a, b) => side(a) - side(b))
+  const within = (limit: number): Api.PhotoSize | Api.PhotoSizeProgressive | null => {
+    const fitting = bySide.filter((size) => side(size) <= limit)
+    return fitting.length > 0 ? (fitting[fitting.length - 1] ?? null) : null
+  }
+  return within(PHOTO_SIDE) ?? within(PHOTO_SIDE_MAX) ?? bySide[bySide.length - 1] ?? null
+}
+
+/**
  * The `rpc` log field: our own contract code for our own refusals (a bare
  * `ContractError` name says nothing about a timeout), the RPC tag otherwise.
  */
@@ -1736,6 +1899,20 @@ function messageKey(message: Api.TypeMessage): string {
 export function messageSummaryOf(message: Api.Message): MessageSummary {
   const date = typeof message.date === 'number' ? message.date : 0
   const rawText = (message as { message?: unknown }).message
+  const media = (message as { media?: unknown }).media
+  const photo =
+    media instanceof Api.MessageMediaPhoto && media.photo instanceof Api.Photo
+  const sticker = media instanceof Api.MessageMediaDocument && isStaticSticker(media)
+  // A spoiler is a flag on the media itself (TL `MessageMediaPhoto.spoiler` /
+  // `MessageMediaDocument.spoiler`), not a text marker.
+  const spoiler =
+    (media instanceof Api.MessageMediaPhoto || media instanceof Api.MessageMediaDocument) &&
+    media.spoiler === true
+  // A view-once photo (`ttl_seconds`) is the sender's "read it and it is gone".
+  // The model is one more reader, so it gets the same treatment as a spoiler.
+  const once =
+    (media instanceof Api.MessageMediaPhoto || media instanceof Api.MessageMediaDocument) &&
+    (media.ttlSeconds ?? 0) > 0
   return {
     id: String(message.id),
     at: new Date(date * 1000).toISOString(),
@@ -1749,7 +1926,31 @@ export function messageSummaryOf(message: Api.Message): MessageSummary {
     // A voice note is the one media kind that becomes text: the page has to
     // know before opening the message (task v0.7 §5).
     ...(isVoiceMessage(message) ? { voice: true } : {}),
+    // v0.9: what the model may be shown, and what it must never be shown.
+    ...(photo ? { photo: true } : {}),
+    ...(sticker ? { sticker: true } : {}),
+    ...(spoiler ? { spoiler: true } : {}),
+    ...(once ? { once: true } : {}),
   }
+}
+
+/**
+ * A static sticker: a picture with the sticker attribute, not an animation.
+ * TGS and WEBM stickers carry `DocumentAttributeAnimated` or
+ * `DocumentAttributeVideo` and are refused — the model would get a still of an
+ * animation nobody asked it to read.
+ */
+function isStaticSticker(media: Api.MessageMediaDocument): boolean {
+  const document = media.document
+  if (!(document instanceof Api.Document)) return false
+  if (!STICKER_MIME.has(document.mimeType)) return false
+  let sticker = false
+  for (const attribute of document.attributes) {
+    if (attribute instanceof Api.DocumentAttributeSticker) sticker = true
+    if (attribute instanceof Api.DocumentAttributeAnimated) return false
+    if (attribute instanceof Api.DocumentAttributeVideo) return false
+  }
+  return sticker
 }
 
 /** A Telegram voice note (an audio file with `voice: true`), not any audio. */

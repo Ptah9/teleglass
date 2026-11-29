@@ -91,12 +91,19 @@ const VOICE_TIMEOUT_MS = 21_000
 const WAIT_TIMEOUT_MS = 30_000
 /**
  * v0.8: the first wave waits for the Telegram context, the week's busy cache
- * (first time only) and the 8 s provider budget. The actions are already on
- * screen, so a slow request costs only the variants.
+ * (first time only) and the 8 s provider budget. v0.9 adds the picture thumbs:
+ * they get at most 4 s after the transcript read, so the worst case is
+ * 8 + 4 + 8 = 20 s, plus a retry only when the provider answered quickly with
+ * an empty body. 22 s leaves that margin without holding the screen on a dead
+ * network. The actions are already on screen: a slow request costs only the
+ * variants.
  */
-const REPLIES_TIMEOUT_MS = 16_000
-/** The calendar wave rebuilds the prompt, reads the week cache and gets 6 s. */
-const CALENDAR_REPLIES_TIMEOUT_MS = 13_000
+const REPLIES_TIMEOUT_MS = 22_000
+/**
+ * The calendar wave rebuilds the prompt (up to 8 s), reads the week cache (4 s)
+ * and gets 6 s from the provider: 18 s, not the 13 this used to be.
+ */
+const CALENDAR_REPLIES_TIMEOUT_MS = 20_000
 /** Google's insert is one request; the glasses must not hang on a dead network. */
 const EVENT_TIMEOUT_MS = 10_000
 /**
@@ -486,7 +493,7 @@ export function createRealApi(base: string): Api {
       // The phone keeps its own value; the echo is the contract for a client
       // that wants to know whether it was normalised.
       const raw = body && typeof body === 'object' ? (body as Record<string, unknown>) : {}
-      return { prefetch: asPrefetchMode(raw.prefetch) }
+      return { prefetch: asPrefetchMode(raw.prefetch), media: raw.media === true }
     },
 
     async setLlmKey(apiKey) {
@@ -539,7 +546,16 @@ export function createRealApi(base: string): Api {
             if (!item || typeof item !== 'object') return []
             const model = item as Record<string, unknown>
             if (typeof model.id !== 'string' || model.id.length === 0) return []
-            return [{ id: model.id, label: typeof model.label === 'string' ? model.label : model.id }]
+            return [
+              {
+                id: model.id,
+                label: typeof model.label === 'string' ? model.label : model.id,
+                // An older backend does not send the field: "does not see" is
+                // the safe answer, the switch stays grey instead of promising
+                // pictures the server would never attach.
+                vision: model.vision === true,
+              },
+            ]
           })
         : []
       return { models, current: typeof raw.current === 'string' ? raw.current : '' }

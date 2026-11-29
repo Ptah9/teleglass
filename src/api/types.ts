@@ -132,6 +132,8 @@ export interface CreatedEvent {
 export interface LlmModelInfo {
   id: string
   label: string
+  /** The model accepts images (Vision); the settings switch depends on it. */
+  vision: boolean
 }
 
 export interface LlmModels {
@@ -201,7 +203,9 @@ export interface Api {
     llmModel: string
     /** How eagerly the glasses warm reply options (v0.8.5). */
     prefetch: PrefetchMode
-  }): Promise<{ prefetch: PrefetchMode }>
+    /** Photos and stickers go to the model (v0.9). */
+    media: boolean
+  }): Promise<{ prefetch: PrefetchMode; media: boolean }>
   /**
    * Sends the LLM API key to the backend, which is the only place it is kept.
    * The WebView never stores it: the field is cleared after this call.

@@ -61,7 +61,7 @@ export function SettingsScreen({
   // The list is the backend's (`GET /llm/models`); the static set is the
   // offline/demo fallback, not a second source of truth.
   const [models, setModels] = useState<LlmModelInfo[]>(() =>
-    LLM_MODELS.map((model) => ({ id: model.id, label: model.label })),
+    LLM_MODELS.map((model) => ({ id: model.id, label: model.label, vision: model.vision })),
   )
 
   // The Google grant lives on the backend: the phone keeps the status, never a
@@ -275,6 +275,10 @@ export function SettingsScreen({
   const telegramLevel: StatusLevel = settings.telegram ? 'ok' : 'off'
   const currentModelLabel =
     models.find((model) => model.id === settings.llmModel)?.label ?? modelLabel(settings.llmModel)
+  // The switch is on screen always: a hidden control would look like a bug to
+  // someone who read about the feature. Without Vision it is grey and says why.
+  const currentModelSeesImages = models.find((model) => model.id === settings.llmModel)?.vision === true
+  const mediaOn = currentModelSeesImages && settings.media
 
   return (
     <div className="phone__main">
@@ -389,6 +393,32 @@ export function SettingsScreen({
               <span>{t('phone.llm.model')}</span>
               <span className="picker-trigger__value">{currentModelLabel}</span>
             </button>
+          </div>
+
+          {/* Photos and stickers in the model's context (v0.9). `settings.media`
+              is kept while a text-only model is chosen: switch back and the
+              checkbox returns as it was. */}
+          <div className="card switch-row">
+            <span id="media-switch-label">{t('phone.settings.media')}</span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={mediaOn}
+              aria-labelledby="media-switch-label"
+              aria-disabled={currentModelSeesImages ? undefined : true}
+              disabled={!currentModelSeesImages}
+              className={`switch${mediaOn ? ' switch--on' : ''}`}
+              onClick={() => onChange({ media: !settings.media })}
+            >
+              <span className="switch__knob" aria-hidden="true" />
+            </button>
+          </div>
+          <div className="field-foot">
+            <span className="detail dim">
+              {currentModelSeesImages
+                ? t('phone.settings.media.hint')
+                : t('phone.settings.media.noVision')}
+            </span>
           </div>
         </section>
 

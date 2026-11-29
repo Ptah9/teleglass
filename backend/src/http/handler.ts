@@ -234,7 +234,7 @@ async function dispatch(
       // The answer echoes the mode the backend will actually use: an unknown
       // value (an older phone that does not send the field at all) lands as
       // `normal`, and the phone can tell that it was normalised.
-      return json(200, { ok: true, prefetch: payload.prefetch })
+      return json(200, { ok: true, prefetch: payload.prefetch, media: payload.media })
     }
 
     case 'POST /llm/key': {
@@ -517,6 +517,9 @@ function readSettings(body: Record<string, unknown>): SettingsPayload {
   // Not a string value the screen offers: `normal` is the safe default, and a
   // missing field is exactly what an older phone sends (task v0.8.5 §4).
   const prefetch = asPrefetchMode(body.prefetch)
+  // Only a literal `true` turns pictures on: a missing field is an old phone,
+  // and a hand-written `"false"` string must not mean "on".
+  const media = body.media === true
 
   if (lang.length > 8 || quickReply.length > 200 || tone.length > 40 || llmModel.length > 64) {
     throw new ContractError('unknown')
@@ -524,7 +527,7 @@ function readSettings(body: Record<string, unknown>): SettingsPayload {
 
   const selectedChats = body.selectedChats
   if (selectedChats === null) {
-    return { lang, quickReply, tone, selectedChats: null, llmModel, prefetch }
+    return { lang, quickReply, tone, selectedChats: null, llmModel, prefetch, media }
   }
   if (!Array.isArray(selectedChats) || selectedChats.length > 200) {
     throw new ContractError('unknown')
@@ -536,5 +539,5 @@ function readSettings(body: Record<string, unknown>): SettingsPayload {
     }
     chats.push(id)
   }
-  return { lang, quickReply, tone, selectedChats: chats, llmModel, prefetch }
+  return { lang, quickReply, tone, selectedChats: chats, llmModel, prefetch, media }
 }

@@ -13,9 +13,14 @@
  * and the prompt carries message text by design.
  */
 
+export type ContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string; detail?: 'low' | 'high' | 'auto' } }
+
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant'
-  content: string
+  /** A plain turn is a string; a turn with pictures is OpenAI's content array. */
+  content: string | ContentPart[]
 }
 
 export type LlmFailure = 'timeout' | 'network' | 'http' | 'shape' | 'empty'

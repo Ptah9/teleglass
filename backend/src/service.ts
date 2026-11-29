@@ -29,6 +29,15 @@ export interface VoiceFile {
   durationSec: number
 }
 
+/**
+ * One picture of a message in memory, for the model's context (v0.9). It never
+ * touches the disk: a photo of someone's chat is not a file to keep.
+ */
+export interface MediaImage {
+  bytes: Buffer
+  mime: string
+}
+
 export interface AuthService {
   /** Drops pending logins left by a previous process; called once at startup. */
   boot(): void
@@ -116,6 +125,14 @@ export interface AuthService {
    * have, `400` for a message that is not a voice note.
    */
   voiceMessageOf(token: string | null, chatId: string, messageId: string): Promise<VoiceAudio>
+
+  /**
+   * The picture of a message: a photo or a static sticker, in memory (v0.9).
+   * `404` for an id this chat does not have, `400` for a message that is not a
+   * picture — and for a picture behind a spoiler, which is refused before a
+   * single byte is asked for.
+   */
+  mediaOf(token: string | null, chatId: string, messageId: string): Promise<MediaImage>
 
   /**
    * Sends an Ogg Opus file as a voice note. `random_id` comes from the same

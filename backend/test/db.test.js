@@ -341,3 +341,71 @@ test('an old plaintext future_token table is dropped, not migrated', () => {
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('settings carry the media switch through putSettings and getSettings', () => {
+  const db = new Db(':memory:')
+  try {
+    const payload = {
+      lang: 'ru',
+      quickReply: '',
+      tone: 'short',
+      selectedChats: null,
+      llmModel: 'deepseek-flash',
+      prefetch: 'normal',
+      media: true,
+    }
+    db.putSettings('s1', payload, 1)
+    assert.equal(db.getSettings('s1')?.media, true)
+
+    // Off is off, not "missing": a settings row always answers the question.
+    db.putSettings('s1', { ...payload, media: false }, 2)
+    assert.equal(db.getSettings('s1')?.media, false)
+
+    // A caller that predates the field (an old phone, an old test) means off.
+    const { media, ...legacy } = payload
+    void media
+    db.putSettings('s1', legacy, 3)
+    assert.equal(db.getSettings('s1')?.media, false)
+  } finally {
+    db.close()
+  }
+})
+
+test('a settings table from before v0.9 gains the media column, rows intact', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'teleglass-settings-'))
+  const file = join(dir, 'db.sqlite')
+  try {
+    // v0.8.5 shape: no `media`, a row a person would hate to lose.
+    const legacy = new DatabaseSync(file)
+    legacy.exec(
+      `CREATE TABLE settings (
+         session_id TEXT PRIMARY KEY,
+         lang TEXT NOT NULL DEFAULT 'en',
+         quick_reply TEXT NOT NULL DEFAULT '',
+         tone TEXT NOT NULL DEFAULT '',
+         selected_chats TEXT,
+         llm_model TEXT NOT NULL DEFAULT '',
+         prefetch TEXT NOT NULL DEFAULT 'normal',
+         updated_at INTEGER NOT NULL
+       )`,
+    )
+    legacy
+      .prepare(
+        `INSERT INTO settings (session_id, lang, quick_reply, tone, selected_chats, llm_model, prefetch, updated_at)
+         VALUES ('s1', 'ru', 'ага', 'warm', NULL, 'deepseek-flash', 'full', 1)`,
+      )
+      .run()
+    legacy.close()
+
+    const db = new Db(file)
+    const row = db.getSettings('s1')
+    assert.equal(row?.lang, 'ru')
+    assert.equal(row?.tone, 'warm')
+    assert.equal(row?.prefetch, 'full')
+    // The new column arrives with its default: pictures are off until asked for.
+    assert.equal(row?.media, false)
+    db.close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

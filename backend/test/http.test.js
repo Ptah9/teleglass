@@ -442,6 +442,29 @@ test('settings accept null and an array, reject a missing field', async () => {
   assert.equal(response.status, 400)
 })
 
+test('settings echo the media switch, and a missing field means off', async () => {
+  const { service, calls } = makeService()
+  const base = { lang: 'ru', quickReply: 'ok', tone: 'short', llmModel: 'gpt', selectedChats: null }
+
+  let response = await handle(
+    deps(service),
+    request('PUT', '/settings', { token: 't', body: JSON.stringify({ ...base, media: true }) }),
+  )
+  assert.equal(response.status, 200)
+  // The echo is what the backend stored, so the phone can tell it was heard.
+  assert.deepEqual(JSON.parse(response.body), { ok: true, prefetch: 'normal', media: true })
+  assert.equal(calls.at(-1)[2].media, true)
+
+  // An older phone does not send the field at all: off, not a 400.
+  response = await handle(
+    deps(service),
+    request('PUT', '/settings', { token: 't', body: JSON.stringify(base) }),
+  )
+  assert.equal(response.status, 200)
+  assert.deepEqual(JSON.parse(response.body), { ok: true, prefetch: 'normal', media: false })
+  assert.equal(calls.at(-1)[2].media, false)
+})
+
 test('logout and DELETE /data are wired, including the /api prefix', async () => {
   const { service, calls } = makeService()
   await handle(deps(service), request('POST', '/auth/logout', { token: 't' }))

@@ -331,11 +331,11 @@ export function createDemoApi(options: DemoApiOptions = {}): Api {
       for (const message of chat.messages) demoRead[message.id] = true
     },
 
-    async putSettings(): Promise<{ prefetch: PrefetchMode }> {
+    async putSettings(): Promise<{ prefetch: PrefetchMode; media: boolean }> {
       // Nothing to mirror: the glasses read the same WebView state directly.
       // The demo has no store, so its honest answer is the default mode.
       await sleep(80)
-      return { prefetch: 'normal' }
+      return { prefetch: 'normal', media: false }
     },
 
     async setLlmKey(): Promise<void> {
@@ -364,7 +364,13 @@ export function createDemoApi(options: DemoApiOptions = {}): Api {
     async llmModels(): Promise<LlmModels> {
       await sleep(120)
       return {
-        models: LLM_MODELS.map((model) => ({ id: model.id, label: model.label })),
+        // `deepseek-flash` sees pictures, `deepseek-v4-pro` does not: the demo
+        // shows the same greyed switch the real backend produces.
+        models: LLM_MODELS.map((model) => ({
+          id: model.id,
+          label: model.label,
+          vision: model.vision,
+        })),
         current: DEFAULT_LLM_MODEL,
       }
     },

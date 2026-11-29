@@ -45,7 +45,9 @@ import {
   calendarUserMessage,
   freeFrom,
   type BusyView,
+  type PromptImage,
   type Tone,
+  type TranscriptItem,
 } from './prompt.js'
 import {
   createOpenAiClient,
@@ -54,9 +56,18 @@ import {
   type LlmClient,
   type LlmCompletion,
 } from './provider.js'
+import { modelSeesImages } from './vision.js'
 
 /** The first provider call: the phone used to give up at 10 s. */
 export const LLM_BUDGET_MS = 8_000
+/**
+ * The transcript read keeps the budget it had before pictures existed (8 s):
+ * three RPCs used to be allowed that long, and cutting it to 5 s would cost a
+ * slow-but-good answer. The pictures then get whatever is left, at most 4 s —
+ * they ride along, they do not push the transcript out.
+ */
+export const MESSAGES_BUDGET_MS = 8_000
+export const MEDIA_BUDGET_MS = 4_000
 /** The calendar-aware second call: shorter, its loss is not fatal. */
 export const CALENDAR_BUDGET_MS = 6_000
 /** The voice window call: one short answer, same budget as the calendar wave. */
@@ -73,6 +84,8 @@ const BUSY_WAIT_MS = 4_000
 const OUT_OF_WEEK_MAX_MS = 60 * 24 * 60 * 60_000
 const DAY_MS = 24 * 60 * 60_000
 const CONTEXT_FETCH = 30
+/** Pictures per request: the last few, not the whole window (task v0.9 §Границы). */
+const MAX_MEDIA_IMAGES = 4
 const SUMMARY_CHARS = 90
 const REPLY_CHARS = 120
 /**
@@ -127,12 +140,20 @@ export interface LlmServiceDeps {
   config: Config
   db: Db
   log: Logger
-  /** Only `messages` and `unreadCount` are used: the LLM cannot reach Telegram. */
-  auth: Pick<AuthService, 'messages' | 'unreadCount'>
+  /**
+   * Only `messages`, `unreadCount` and `mediaOf` are used: the LLM cannot reach
+   * Telegram beyond "the window and the pictures of that window".
+   */
+  auth: Pick<AuthService, 'messages' | 'unreadCount' | 'mediaOf'>
   /** Busy intervals for the prompt; absent in tests that do not need them. */
   google?: Pick<GoogleApi, 'connected' | 'busyWeek' | 'busyRange' | 'eventsWithin'>
   /** Tests inject a fake provider; production builds one from `.env`. */
   client?: LlmClient
+}
+
+/** Whether this call may carry pictures; the calendar wave says no. */
+interface PrepareOptions {
+  images: boolean
 }
 
 /** The first-call prompt plus everything the second call must rebuild exactly. */
@@ -142,13 +163,24 @@ interface Prepared {
   model: string
   long: boolean
   promptChars: number
+  /** Pictures that actually went into this request (for `llm.ok`). */
+  images: number
+  /** Pictures skipped because they were under a spoiler (diagnostics only). */
+  hidden: number
+  /** Pictures the request promised to carry; `images < expected` means a hole. */
+  expected: number
+}
+
+/** A picture the model must never receive: hidden by the sender, or view-once. */
+function isHidden(message: MessageSummary): boolean {
+  return message.spoiler === true || message.once === true
 }
 
 export class LlmService implements LlmApi {
   private readonly config: Config
   private readonly db: Db
   private readonly log: Logger
-  private readonly auth: Pick<AuthService, 'messages' | 'unreadCount'>
+  private readonly auth: Pick<AuthService, 'messages' | 'unreadCount' | 'mediaOf'>
   private readonly google: Pick<
     GoogleApi,
     'connected' | 'busyWeek' | 'busyRange' | 'eventsWithin'
@@ -176,13 +208,23 @@ export class LlmService implements LlmApi {
   }
 
   models(token: string | null): LlmModels {
-    const list = this.config.llmModels.map((id) => ({ id, label: MODEL_LABELS[id] ?? id }))
+    const list = this.config.llmModels.map((id) => ({
+      id,
+      label: MODEL_LABELS[id] ?? id,
+      vision: modelSeesImages(id, this.config.llmVisionModels),
+    }))
     const sessionId = this.sessionIdOf(token)
     const stored = sessionId ? this.db.getSettings(sessionId)?.llm_model ?? '' : ''
     const current = list.some((model) => model.id === stored)
       ? stored
       : this.config.llmModel ?? list[0]?.id ?? ''
-    if (list.length === 0 && current !== '') list.push({ id: current, label: MODEL_LABELS[current] ?? current })
+    if (list.length === 0 && current !== '') {
+      list.push({
+        id: current,
+        label: MODEL_LABELS[current] ?? current,
+        vision: modelSeesImages(current, this.config.llmVisionModels),
+      })
+    }
     return { models: list, current }
   }
 
@@ -263,6 +305,8 @@ export class LlmService implements LlmApi {
         ms: Date.now() - started,
         cache: true,
         cacheHit: 0,
+        images: prepared.images,
+        hidden: prepared.hidden,
       })
       return { ...cached, calendar: claim?.calendar ?? null }
     }
@@ -270,9 +314,14 @@ export class LlmService implements LlmApi {
     const client = this.injected ?? createOpenAiClient(this.baseUrl(), apiKey)
     let completion: LlmCompletion | null = null
     let answer: LlmReply | null = null
+    // A prompt that lost its pictures (the provider refused the blocks): the
+    // answer is still the person's, but it did not see the photos, so it must
+    // not be cached for a day under the key that promised them.
+    let seenText = prepared.prompt
+    let picturesLost = prepared.images < prepared.expected
     for (let attempt = 0; attempt < 2 && answer === null; attempt++) {
       try {
-        completion = await client.complete(prepared.prompt, {
+        completion = await client.complete(seenText, {
           model: prepared.model,
           timeoutMs: LLM_BUDGET_MS,
         })
@@ -282,6 +331,15 @@ export class LlmService implements LlmApi {
         // the same single retry as whitespace, then `llm.badjson`.
         if (reason === 'empty') {
           this.log.warn('llm.empty', { model: prepared.model, ms: Date.now() - started })
+          continue
+        }
+        // A provider that rejects `image_url` blocks (a wrong id in
+        // LLM_VISION_MODELS, a changed format) costs the pictures, not the whole
+        // answer: retry once with the text the same prompt already carries.
+        if (reason === 'http' && prepared.images > 0 && !picturesLost) {
+          picturesLost = true
+          seenText = textOnlyPrompt(prepared.prompt)
+          this.log.warn('llm.images.refused', { model: prepared.model })
           continue
         }
         this.fail(reason, prepared.model, started)
@@ -302,8 +360,16 @@ export class LlmService implements LlmApi {
     // when the next successful call is what triggers the cleanup.
     this.db.deleteExpiredLlmCache(now - CACHE_TTL_MS)
     this.db.deleteExpiredLlmClaim(now - CACHE_TTL_MS)
-    this.db.putLlmCache(prepared.cacheKey, answer.summary, answer.replies, now)
-    this.db.putLlmClaim(prepared.cacheKey, completion.content, JSON.stringify(prepared.prompt), now)
+    // Pictures that never arrived (or were refused) are not cached: the person
+    // asked something about a photo, and a 24-hour answer that never saw it is
+    // worse than asking again. The next tap retries the download.
+    if (!picturesLost) this.db.putLlmCache(prepared.cacheKey, answer.summary, answer.replies, now)
+    this.db.putLlmClaim(
+      prepared.cacheKey,
+      completion.content,
+      JSON.stringify(claimPromptOf(prepared.prompt)),
+      now,
+    )
     this.lastFailure = null
     this.log.info('llm.ok', {
       model: prepared.model,
@@ -311,6 +377,9 @@ export class LlmService implements LlmApi {
       ms: now - started,
       cache: false,
       cacheHit: completion.cacheHitTokens,
+      images: prepared.images,
+      hidden: prepared.hidden,
+      ...(picturesLost ? { partial: true } : {}),
     })
     return answer
   }
@@ -335,7 +404,11 @@ export class LlmService implements LlmApi {
     // shared between the two routes: replaying a freshly rebuilt prompt would
     // break the provider's prefix cache (the clock moved) and, worse, would no
     // longer be the same session the assistant turn belongs to.
-    const prepared = await this.prepare(token, sessionId, chatId, messageId, started)
+    const prepared = await this.prepare(token, sessionId, chatId, messageId, started, {
+      // The second call is about time. Its prompt is replayed from SQLite, where
+      // base64 would be megabytes per row — so no pictures here, ever.
+      images: false,
+    })
     const claim = this.claimOf(prepared.cacheKey, started)
     if (claim === null || claim.calendar === null) return empty
     const from = parseMsk(claim.calendar.from)
@@ -406,7 +479,7 @@ export class LlmService implements LlmApi {
     this.lastFailure = null
     this.log.info('llm.ok', {
       model: prepared.model,
-      promptChars: messages.reduce((sum, message) => sum + message.content.length, 0),
+      promptChars: messages.reduce((sum, message) => sum + contentChars(message.content), 0),
       ms: Date.now() - started,
       cache: false,
       cacheHit: completion.cacheHitTokens,
@@ -478,6 +551,7 @@ export class LlmService implements LlmApi {
     chatId: string,
     messageId: string,
     started: number,
+    opts: PrepareOptions = { images: true },
   ): Promise<Prepared> {
     const settings = this.db.getSettings(sessionId)
     const tone = toneOf(settings?.tone)
@@ -486,9 +560,11 @@ export class LlmService implements LlmApi {
 
     let messages: MessageSummary[]
     try {
+      // The transcript keeps its own budget (v0.9 changed nothing here): a slow
+      // Telegram costs the answer only past the same 8 s it always had.
       const raced = await raceTimeout(
         this.auth.messages(token, chatId, CONTEXT_FETCH, true),
-        Math.max(1, started + LLM_BUDGET_MS - Date.now()),
+        Math.max(1, started + MESSAGES_BUDGET_MS - Date.now()),
       )
       if (raced.timedOut) {
         this.fail('timeout', model, started)
@@ -522,20 +598,101 @@ export class LlmService implements LlmApi {
     )
     const long = isLong(target.text)
 
+    // Pictures: only the last MAX_MEDIA_IMAGES of the window, and only when the
+    // person asked for them *and* the chosen model can see.
+    const sees = settings?.media === true && modelSeesImages(model, this.config.llmVisionModels)
+    const pictures = sees
+      ? transcript.filter((message) => message.photo === true || message.sticker === true)
+      : []
+    // Counted, not downloaded: a spoiler and a view-once photo are the two
+    // things the model must never receive, and the log has to show they were
+    // skipped rather than absent.
+    const hidden = pictures.filter((message) => isHidden(message)).length
+    const wanted = pictures.filter((message) => !isHidden(message)).slice(-MAX_MEDIA_IMAGES)
+    // 1..N in the order the pictures are spoken about, nearest to the answered
+    // message last — the same numbers the markers in the text carry.
+    const numbers = new Map(wanted.map((message, at) => [message.id, at + 1]))
+    // The key is built before the pictures are fetched: it depends on their ids,
+    // not on their bytes. A warmed answer then costs no download at all — the
+    // common path is a prefetched reply, where four thumbs per tap would be
+    // latency and Telegram traffic bought for nothing.
+    const mediaKey =
+      sees && wanted.length > 0
+        ? `:media:${createHash('sha256')
+            .update(wanted.map((message) => message.id).join(','), 'utf8')
+            .digest('hex')}`
+        : ''
+    const cacheKey =
+      cacheKeyOf(chatId, messageId, tone, model, lang) +
+      (transcribed ? ':transcript' : '') +
+      mediaKey
+    // A cached answer is answered from the cache; the prompt built below is then
+    // never sent, so the pictures are not worth fetching.
+    const cached = this.db.getLlmCache(cacheKey, started - CACHE_TTL_MS) !== null
+    const lost = new Set<string>()
+    const images: PromptImage[] = []
+    if (opts.images && wanted.length > 0 && !cached) {
+      // Whatever is left of the transcript budget, but never more than 4 s:
+      // pictures ride along, they do not push the answer out.
+      const deadline = Math.min(started + MESSAGES_BUDGET_MS, Date.now() + MEDIA_BUDGET_MS)
+      // Parallel on purpose: four thumbs in a row would spend the budget of the
+      // first one on the second. A failed or late picture is simply absent.
+      const settled = await Promise.allSettled(
+        wanted.map(async (message) => {
+          const raced = await raceTimeout(
+            this.auth.mediaOf(token, chatId, message.id),
+            Math.max(1, deadline - Date.now()),
+          )
+          return raced.timedOut ? null : raced.value
+        }),
+      )
+      settled.forEach((result, at) => {
+        const picture = result.status === 'fulfilled' ? result.value : null
+        const message = wanted[at] as MessageSummary
+        if (picture === null || picture.bytes.length === 0) {
+          // The marker in the transcript stays, the number goes: the model must
+          // not talk about a picture that never arrived.
+          lost.add(message.id)
+          this.log.warn('media.failed', {
+            chatId,
+            messageId: message.id,
+            reason: result.status === 'rejected' ? 'download' : 'timeout',
+          })
+          return
+        }
+        images.push({
+          n: at + 1,
+          url: `data:${picture.mime};base64,${picture.bytes.toString('base64')}`,
+        })
+      })
+    }
+
+    const userItems: TranscriptItem[] = transcript.map((message) => {
+      const n = numbers.get(message.id)
+      if (n === undefined) {
+        const skipped = sees && isHidden(message) && (message.photo === true || message.sticker === true)
+        return skipped
+          ? { text: message.text, out: message.out, image: 'hidden' }
+          : { text: message.text, out: message.out }
+      }
+      return { text: message.text, out: message.out, image: lost.has(message.id) ? 'lost' : n }
+    })
+
     // The busy part of the week is NOT in the first prompt: the options that do
     // not depend on the calendar must not wait for Google (up to 4 s on a cold
     // cache) and must not name times. `Сейчас` is always there, because the model
     // resolves «завтра» and «в среду» from it.
     const now = nowLine(started)
-    const prompt = promptMessages(lang, tone, long, transcript, now)
-    const cacheKey =
-      cacheKeyOf(chatId, messageId, tone, model, lang) + (transcribed ? ':transcript' : '')
+    const prompt = promptMessages(lang, tone, long, userItems, now, images)
     return {
       prompt,
       cacheKey,
       model,
       long,
-      promptChars: prompt.reduce((sum, message) => sum + message.content.length, 0),
+      promptChars: prompt.reduce((sum, message) => sum + contentChars(message.content), 0),
+      images: images.length,
+      hidden,
+      expected: opts.images ? wanted.length : 0,
     }
   }
 
@@ -683,6 +840,58 @@ function cacheKeyOf(
   return createHash('sha256')
     .update([chatId, messageId, tone, model, lang].join('\u0000'), 'utf8')
     .digest('hex')
+}
+
+/**
+ * Rendered length of a turn — the text the model reads. An image block counts
+ * as zero: its `data:` URL is 100 KB of base64, and adding that made the metric
+ * useless (157 759 "chars" for one photo) and incomparable between a cached
+ * answer without pictures and a fresh one with them.
+ */
+function contentChars(content: ChatMessage['content']): number {
+  if (typeof content === 'string') return content.length
+  return content.reduce((sum, part) => sum + (part.type === 'text' ? part.text.length : 0), 0)
+}
+
+/**
+ * The same prompt without its pictures. `withImages` puts the whole transcript
+ * into the first text block and then a label per image; a label without its
+ * image would only invite the model to describe a photo it cannot see, so the
+ * text-only fallback keeps the transcript block alone.
+ */
+function textOnlyPrompt(prompt: readonly ChatMessage[]): ChatMessage[] {
+  return prompt.map((message) => {
+    if (typeof message.content === 'string') return message
+    const first = message.content[0]
+    return { role: message.role, content: first?.type === 'text' ? first.text : '' }
+  })
+}
+
+/**
+ * The prompt as it may be stored: the claim is replayed by the calendar wave,
+ * and a base64 picture would be megabytes per row in SQLite. The user turn is
+ * flattened back to one string — text stays text, an image becomes a one-line
+ * note — because `parsePrompt` only knows strings, and the replayed prompt must
+ * parse (task v0.9 §5.7).
+ */
+function claimPromptOf(prompt: readonly ChatMessage[]): ChatMessage[] {
+  return prompt.map((message) => {
+    if (typeof message.content === 'string') return message
+    // The image block is always preceded by its own label (`Фото N:`). Taking N
+    // from that label, not from a fresh counter, keeps the note honest when a
+    // picture in the middle failed: labels 1 and 3 with a hole at 2 used to be
+    // renumbered 1 and 2, so the calendar replay read «фото 2» under «Фото 3».
+    let label = ''
+    const lines = message.content.map((part) => {
+      if (part.type === 'text') {
+        const found = /^Фото (\d+):$/.exec(part.text)
+        if (found) label = found[1] ?? ''
+        return part.text
+      }
+      return label.length > 0 ? `[фото ${label} — не сохраняется]` : '[фото — не сохраняется]'
+    })
+    return { role: message.role, content: lines.join('\n') }
+  })
 }
 
 /**

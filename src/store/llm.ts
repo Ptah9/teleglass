@@ -11,8 +11,10 @@
  */
 
 export const LLM_MODELS = [
-  { id: 'deepseek-flash', label: 'DeepSeek Flash' },
-  { id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' },
+  // `vision` matches the backend table (`llm/vision.ts`): the offline fallback
+  // must not promise a picture the model cannot read.
+  { id: 'deepseek-flash', label: 'DeepSeek Flash', vision: true },
+  { id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro', vision: false },
 ] as const
 
 /**

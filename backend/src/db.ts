@@ -46,6 +46,8 @@ export interface SettingsRow {
   selected_chats: string | null
   llm_model: string
   prefetch: string
+  /** Photos and stickers in the model's context; the column is 0/1. */
+  media: boolean
 }
 
 export interface CachedReply {
@@ -105,6 +107,7 @@ CREATE TABLE IF NOT EXISTS settings (
   selected_chats TEXT,
   llm_model TEXT NOT NULL DEFAULT '',
   prefetch TEXT NOT NULL DEFAULT 'normal',
+  media INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
 
@@ -205,17 +208,24 @@ export class Db {
   }
 
   /**
-   * A file written before v0.8.5 has a `settings` table without `prefetch`.
-   * Unlike `future_token`, this row is the person's own settings (tone, chat
-   * list, model), so the table is extended in place: `ADD COLUMN` with a default
-   * keeps every existing row and gives old ones `normal`.
+   * A file written before v0.8.5 has a `settings` table without `prefetch`, and
+   * one before v0.9 has none of `media`. Unlike `future_token`, this row is the
+   * person's own settings (tone, chat list, model), so the table is extended in
+   * place: `ADD COLUMN` with a default keeps every existing row and gives old
+   * ones `normal` / off. Each column is checked on its own — an early return on
+   * the first one would leave the second missing after an upgrade.
    */
   private ensureSettingsColumns(): void {
     const columns = this.db.prepare('PRAGMA table_info(settings)').all() as unknown as Array<{
       name: string
     }>
-    if (columns.some((column) => column.name === 'prefetch')) return
-    this.db.exec("ALTER TABLE settings ADD COLUMN prefetch TEXT NOT NULL DEFAULT 'normal'")
+    const names = new Set(columns.map((column) => column.name))
+    if (!names.has('prefetch')) {
+      this.db.exec("ALTER TABLE settings ADD COLUMN prefetch TEXT NOT NULL DEFAULT 'normal'")
+    }
+    if (!names.has('media')) {
+      this.db.exec('ALTER TABLE settings ADD COLUMN media INTEGER NOT NULL DEFAULT 0')
+    }
   }
 
   // ---- session -----------------------------------------------------------
@@ -356,8 +366,8 @@ export class Db {
   putSettings(sessionId: string, payload: SettingsPayload, now: number): void {
     this.db
       .prepare(
-        `INSERT INTO settings (session_id, lang, quick_reply, tone, selected_chats, llm_model, prefetch, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO settings (session_id, lang, quick_reply, tone, selected_chats, llm_model, prefetch, media, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(session_id) DO UPDATE SET
            lang = excluded.lang,
            quick_reply = excluded.quick_reply,
@@ -365,6 +375,7 @@ export class Db {
            selected_chats = excluded.selected_chats,
            llm_model = excluded.llm_model,
            prefetch = excluded.prefetch,
+           media = excluded.media,
            updated_at = excluded.updated_at`,
       )
       .run(
@@ -375,18 +386,22 @@ export class Db {
         payload.selectedChats === null ? null : JSON.stringify(payload.selectedChats),
         payload.llmModel,
         payload.prefetch,
+        // A caller that predates the field (an old phone, a test) means "off",
+        // not "fail": the handler already normalises it, this is the floor.
+        payload.media === true ? 1 : 0,
         now,
       )
   }
 
-  /** Settings the LLM needs: tone, language fallback, model. */
+  /** Settings the LLM needs: tone, language fallback, model, media. */
   getSettings(sessionId: string): SettingsRow | null {
     const row = this.db
       .prepare(
-        'SELECT lang, quick_reply, tone, selected_chats, llm_model, prefetch FROM settings WHERE session_id = ?',
+        'SELECT lang, quick_reply, tone, selected_chats, llm_model, prefetch, media FROM settings WHERE session_id = ?',
       )
-      .get(sessionId)
-    return (row as unknown as SettingsRow | undefined) ?? null
+      .get(sessionId) as unknown as (Omit<SettingsRow, 'media'> & { media: number }) | undefined
+    if (!row) return null
+    return { ...row, media: row.media === 1 }
   }
 
   // ---- LLM key -----------------------------------------------------------

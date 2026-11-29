@@ -52,6 +52,13 @@ const FEED_WATCH_RETRY_MS = 5_000
  * duplicated loop (a reloaded WebView, a second tab) from spinning.
  */
 const FEED_WATCH_SPIN_MS = 1_000
+/**
+ * A settings write that failed (backend asleep, network gone) is tried again:
+ * `media` = "photos may go to the model" is enforced only on the server, so a
+ * lost write would leave the server sending what the person just turned off.
+ */
+const MIRROR_RETRY_MS = 4_000
+const MIRROR_TRIES = 5
 
 export default function App() {
   const dev = useMemo(() => {
@@ -658,9 +665,15 @@ export default function App() {
 
   // Mirror to the backend for the LLM (tone) and the server-side flow. Debounced:
   // typing a quick reply must not send a request per keystroke.
+  //
+  // A failed write is retried: `media` is consent to send pictures to the model,
+  // and only the backend acts on it — a lost PUT would leave the server sending
+  // photos the person had just turned off, while the phone showed "off".
   useEffect(() => {
     if (!page) return
-    const timer = window.setTimeout(() => {
+    let stopped = false
+    let timer = 0
+    const mirror = (attempt: number) => {
       void api
         .putSettings({
           lang: settings.lang,
@@ -669,19 +682,32 @@ export default function App() {
           selectedChats: settings.selectedChats,
           llmModel: settings.llmModel,
           prefetch: settings.prefetch,
+          media: settings.media,
         })
-        // The backend echoes the mode it stored. The phone stays the source of
-        // truth (the glasses read it from here, not from the server), so a
-        // mismatch is only worth a line: it means the two disagree on a value,
-        // not that a screen has to change under the person.
+        // The backend echoes what it stored. The phone stays the source of truth
+        // (the glasses read it from here, not from the server), so a mismatch is
+        // only worth a line: it means the two disagree on a value, not that a
+        // screen has to change under the person.
         .then((stored) => {
-          if (!api.demo && stored.prefetch !== settings.prefetch) {
+          if (stopped || api.demo) return
+          if (stored.prefetch !== settings.prefetch) {
             console.warn('[teleglass] the backend stored another prefetch mode:', stored.prefetch)
           }
+          if (typeof stored.media === 'boolean' && stored.media !== settings.media) {
+            console.warn('[teleglass] the backend stored another media flag:', stored.media)
+          }
         })
-        .catch((err: unknown) => console.warn('[teleglass] settings were not mirrored:', err))
-    }, 600)
-    return () => window.clearTimeout(timer)
+        .catch((err: unknown) => {
+          console.warn('[teleglass] settings were not mirrored:', err)
+          if (stopped || attempt + 1 >= MIRROR_TRIES) return
+          timer = window.setTimeout(() => mirror(attempt + 1), MIRROR_RETRY_MS)
+        })
+    }
+    timer = window.setTimeout(() => mirror(0), 600)
+    return () => {
+      stopped = true
+      window.clearTimeout(timer)
+    }
   }, [page, settings])
 
   const updateSettings = useCallback((patch: Partial<Settings>) => {

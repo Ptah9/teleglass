@@ -72,6 +72,14 @@ export interface MessageSummary {
    * page asks for its transcript when the message is opened (v0.7 §5).
    */
   voice?: boolean
+  /** The message carries a photograph (v0.9: the model may see it). */
+  photo?: boolean
+  /** The message is a static sticker — a picture, not an animation (v0.9). */
+  sticker?: boolean
+  /** The picture is behind a spoiler: the model is never shown it (v0.9). */
+  spoiler?: boolean
+  /** A view-once picture (`ttl_seconds`): also never shown to the model (v0.9). */
+  once?: boolean
 }
 
 /** The window the model asks about when a reply depends on the calendar. */
@@ -120,6 +128,8 @@ export interface CreatedEvent {
 export interface LlmModelInfo {
   id: string
   label: string
+  /** The model accepts images (Vision). Additive: an old screen ignores it. */
+  vision: boolean
 }
 
 export interface LlmModels {
@@ -135,6 +145,8 @@ export interface SettingsPayload {
   llmModel: string
   /** How eagerly the glasses warm reply options (v0.8.5). */
   prefetch: PrefetchMode
+  /** Photos and stickers go into the model's context (v0.9). Default `false`. */
+  media: boolean
 }
 
 /**

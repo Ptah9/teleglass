@@ -40,6 +40,8 @@ export interface Config {
   llmModel: string | null
   /** Models offered to T3, in `.env` order. */
   llmModels: string[]
+  /** `LLM_VISION_MODELS`; empty means the table in `llm/vision.ts`. */
+  llmVisionModels: string[]
   /** Local whisper.cpp server; audio never leaves the machine. */
   whisperUrl: string
   /** `ggml-small.bin`; missing model is `502 stt`, not a crash. */
@@ -98,6 +100,14 @@ export function parseConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const llmModel = emptyToNull(env.LLM_MODEL) ?? llmModels[0] ?? null
   if (llmModel && !llmModels.includes(llmModel)) llmModels.unshift(llmModel)
 
+  // Which models see images. Empty is the documented table (`llm/vision.ts`),
+  // not "nobody": a missing variable must not silently switch the feature off.
+  const llmVisionModels = (env.LLM_VISION_MODELS ?? '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter((value) => value.length > 0 && value.length <= 64)
+    .slice(0, 20)
+
   const whisperUrl = (emptyToNull(env.WHISPER_URL) ?? 'http://127.0.0.1:8081').replace(/\/+$/, '')
   if (!/^https?:\/\//i.test(whisperUrl)) {
     throw new Error('WHISPER_URL must start with http:// or https://')
@@ -122,6 +132,7 @@ export function parseConfig(env: NodeJS.ProcessEnv = process.env): Config {
     llmApiKey: emptyToNull(env.LLM_API_KEY),
     llmModel,
     llmModels,
+    llmVisionModels,
     whisperUrl,
     whisperModel,
     googleClientId: emptyToNull(env.GOOGLE_CLIENT_ID),

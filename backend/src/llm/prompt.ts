@@ -9,7 +9,7 @@
  * prompt itself stays Russian.
  */
 
-import type { ChatMessage } from './provider.js'
+import type { ChatMessage, ContentPart } from './provider.js'
 import type { PromptLang } from './lang.js'
 
 export type Tone = 'short' | 'warm' | 'formal'
@@ -102,18 +102,29 @@ export function buildSystem(
 export interface TranscriptItem {
   text: string
   out: boolean
+  /**
+   * A picture of this message and its number in the request, `'hidden'` for a
+   * photo behind a spoiler (never downloaded) or `'lost'` when the download
+   * failed. Absent on a text message (v0.9).
+   */
+  image?: number | 'hidden' | 'lost'
 }
 
 /**
  * The last messages up to (and including) the one being answered, each on one
  * line, media already a word. Cutting is by word so a sentence does not end
  * mid-word for no reason.
+ *
+ * A picture is marked in the line itself (`[фото 1]`): the image blocks travel
+ * next to this text, and the model has to know which line they belong to.
  */
 export function buildUser(messages: readonly TranscriptItem[]): string {
   const window = messages.slice(-CONTEXT_MESSAGES)
   const lines = window.map((message) => {
     const who = message.out ? 'Исходящее' : 'Входящее'
-    return `${who}: ${cutWords(flatten(message.text), MESSAGE_CHARS)}`
+    const marker = imageMarker(message.image)
+    const body = cutWords(flatten(message.text), MESSAGE_CHARS)
+    return `${who}: ${marker === null ? body : `${marker} ${body}`}`
   })
   return [
     'Переписка, старые сообщения сверху:',
@@ -122,16 +133,50 @@ export function buildUser(messages: readonly TranscriptItem[]): string {
   ].join('\n')
 }
 
+/** The marker in front of the line: present only when pictures are in play. */
+function imageMarker(image: TranscriptItem['image']): string | null {
+  if (image === 'hidden') return '[фото, скрыто]'
+  // Downloaded or not, it was a picture and the model must know that.
+  if (image === 'lost') return '[фото]'
+  if (typeof image === 'number') return `[фото ${image}]`
+  return null
+}
+
+export interface PromptImage {
+  /** 1..N in the order the pictures appear in the transcript. */
+  n: number
+  /** An OpenAI-compatible `image_url`: a `data:` URL, never a link to Telegram. */
+  url: string
+}
+
+/**
+ * The user turn as blocks: the transcript text, then one labelled picture per
+ * image block. `low` is a 512×512 resize — a whole photo costs at most 1024
+ * tokens, and the task is "what is on it", not "read the fine print".
+ */
+export function withImages(text: string, images: readonly PromptImage[]): ContentPart[] {
+  const parts: ContentPart[] = [{ type: 'text', text }]
+  for (const image of images) {
+    parts.push({ type: 'text', text: `Фото ${image.n}:` })
+    parts.push({ type: 'image_url', image_url: { url: image.url, detail: 'low' } })
+  }
+  return parts
+}
+
 export function promptMessages(
   lang: PromptLang,
   tone: Tone,
   long: boolean,
   transcript: readonly TranscriptItem[],
   now: string | null = null,
+  images: readonly PromptImage[] = [],
 ): ChatMessage[] {
+  const text = buildUser(transcript)
   return [
     { role: 'system', content: buildSystem(lang, tone, long, now) },
-    { role: 'user', content: buildUser(transcript) },
+    // Without pictures the content stays a plain string, byte for byte: the
+    // provider caches on the prefix, and an array wrapper would break the hit.
+    { role: 'user', content: images.length > 0 ? withImages(text, images) : text },
   ]
 }
 

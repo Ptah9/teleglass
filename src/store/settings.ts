@@ -33,6 +33,12 @@ export interface Settings {
    * A blob written before this field — and the demo — reads `normal`.
    */
   prefetch: PrefetchMode
+  /**
+   * Photos and static stickers of the window go to the model (v0.9). A blob
+   * written before this field means off: the model never gets a picture the
+   * person did not ask it to see.
+   */
+  media: boolean
 }
 
 /** Quick reply budget from ux-webview.md §3 (T3). */
@@ -56,6 +62,7 @@ export function defaultSettings(): Settings {
     telegram: false,
     llmModel: DEFAULT_LLM_MODEL,
     prefetch: 'normal',
+    media: false,
   }
 }
 
@@ -96,6 +103,7 @@ export function loadSettings(): Settings {
       telegram: parsed.telegram === true,
       llmModel: isLlmModel(parsed.llmModel) ? parsed.llmModel : fallback.llmModel,
       prefetch: prefetchOf(parsed.prefetch),
+      media: parsed.media === true,
     }
   } catch {
     return fallback
